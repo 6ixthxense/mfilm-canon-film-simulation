@@ -81,6 +81,7 @@ import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val SAFELIGHT = Color(0xFFD92B1C)
 private val SAFELIGHT_DIM = Color(0xFF5C150E)
@@ -591,7 +592,11 @@ private fun ImportEditorScreen(
         value = withContext(Dispatchers.IO) {
             val copy = base.copy(Bitmap.Config.ARGB_8888, true)
             val seed = 7919 * (activeIdx + 1) + filmIdx * 97
-            Native.gradeBitmap(copy, filmIdx, pushEv, grainPct, halPct, seed)
+            // Grain is added pixel by pixel, so shrinking the full-size file averages it down by the
+            // same ratio as the preview is smaller. Scale it here so the preview shows what gets saved.
+            val fullW = basePair?.second?.first ?: base.width
+            val previewGrain = (grainPct * minOf(1f, base.width.toFloat() / fullW)).roundToInt()
+            Native.gradeBitmap(copy, filmIdx, pushEv, previewGrain, halPct, seed)
             if (lightLeak > 0 || dust > 0) {
                 Card.applyAnalogEffects(copy, seed, lightLeak, dust)
             }
