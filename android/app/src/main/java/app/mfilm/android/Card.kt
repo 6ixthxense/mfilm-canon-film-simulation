@@ -546,8 +546,10 @@ class Card(private val context: Context) {
                     val legacyKey = "${folder.name}/${p.name}:${p.length()}"
                     if (key in seen || legacyKey in seen) continue
                     if (toGallery(folder.name, p)) {
-                        seen += key
-                        exportedList.appendText(key + "\n")
+                        // the export writes EXIF into the print: remember it as it is now
+                        val done = "${folder.name}/${p.name}:${p.length()}:${p.lastModified()}"
+                        seen += done
+                        exportedList.appendText(done + "\n")
                         n++
                     }
                 }

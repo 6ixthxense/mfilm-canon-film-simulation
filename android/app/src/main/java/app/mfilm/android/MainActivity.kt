@@ -101,6 +101,7 @@ class MainActivity : ComponentActivity() {
     // saving imports takes seconds per photo: not on the queue the camera's shots wait in
     private val importExecutor = Executors.newSingleThreadExecutor()
     private var previewUseCase: Preview? = null
+    private var histogramFailed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var soundPool: SoundPool? = null
     private var sfxShutter = 0
@@ -486,7 +487,7 @@ class MainActivity : ComponentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
         else askCamera.launch(Manifest.permission.CAMERA)
 
-        if (!DevelopState.running) card.exportPrints()
+        DevelopService.catchUp(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1252,7 +1253,10 @@ class MainActivity : ComponentActivity() {
                                 ui.histogram = norm
                                 ui.highlightClipped = isClip
                             }
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            // this runs several times a second: once is enough in the log
+                            if (!histogramFailed) Log.w(Card.TAG, "histogram", t)
+                            histogramFailed = true
                             runCatching { bmp.recycle() }
                         }
                     }

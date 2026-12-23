@@ -11,6 +11,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.os.IBinder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -90,7 +91,7 @@ class DevelopService : Service() {
         queue.add(DevJob(rollNo, size, push, targetFrame, grainPct, halPct, generation))
         DevelopState.queuedCount = queue.size
         DevelopState.running = true
-        lastStart = startId
+        val mine = ++starts
 
         // one task per start, on one thread: a task with nothing left to do just finishes
         val app = applicationContext
@@ -142,12 +143,7 @@ class DevelopService : Service() {
                         val card = Card(app)
                         val prefs = app.getSharedPreferences("MainActivity", MODE_PRIVATE)
                         // also after Stop, for the frames that did finish
-                        card.postProcessRollPrints(
-                            job.rollNo, job.targetFrame,
-                            prefs.getInt("light_leak_mode", 0),
-                            prefs.getInt("dust_mode", 0),
-                            prefs.getBoolean("film_rebate", false),
-                        )
+                        finishPrints(app, card, job.rollNo, job.targetFrame)
                         if (cancelled()) continue
                         totalSaved += card.exportPrintsSync()
                         val autoClean = prefs.getBoolean("auto_clean_raw", false)
@@ -168,7 +164,7 @@ class DevelopService : Service() {
                     Native.devClose()
                     // on the main thread, so a start that came in meanwhile is seen
                     main.post {
-                        if (startId == lastStart) {
+                        if (mine == starts) {
                             DevelopState.queuedCount = 0
                             DevelopState.running = false
                             DevelopState.preview = null
@@ -192,7 +188,34 @@ class DevelopService : Service() {
         private val worker = Executors.newSingleThreadExecutor()
         private val queue = ConcurrentLinkedQueue<DevJob>()
         @Volatile private var generation = 0
-        private var lastStart = 0
+        private var starts = 0              // jobs started, across service instances
+
+        /** At launch: finish (crop, effects) and export any print a job didn't get to, e.g. because
+         * the app was closed mid-roll. On the worker, so it never touches a print being developed. */
+        fun catchUp(context: Context) {
+            val app = context.applicationContext
+            worker.execute {
+                try {
+                    val card = Card(app)
+                    for (roll in parseLabRolls(Native.labRolls())) {
+                        if (roll.jpegs > 0) finishPrints(app, card, roll.number, 0)
+                    }
+                    card.exportPrintsSync()
+                } catch (t: Throwable) {
+                    Log.e(Card.TAG, "catch up", t)
+                }
+            }
+        }
+
+        private fun finishPrints(app: Context, card: Card, rollNo: Int, targetFrame: Int) {
+            val prefs = app.getSharedPreferences("MainActivity", MODE_PRIVATE)
+            card.postProcessRollPrints(
+                rollNo, targetFrame,
+                prefs.getInt("light_leak_mode", 0),
+                prefs.getInt("dust_mode", 0),
+                prefs.getBoolean("film_rebate", false),
+            )
+        }
 
         private const val NOTIF_ID = 42
         const val ACTION_STOP = "app.mfilm.android.STOP_DEV"
