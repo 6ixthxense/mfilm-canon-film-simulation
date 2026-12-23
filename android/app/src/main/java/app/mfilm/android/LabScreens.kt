@@ -577,11 +577,14 @@ private fun ImportEditorScreen(
     val selectedFilm = catalog.find { it.index == filmIdx } ?: catalog.firstOrNull()
     val activeUri = uris.getOrElse(activeIdx) { uris.first() }
 
+    var loadFailed by remember(activeUri) { mutableStateOf(false) }
+
     // Decode preview-sized upright copy (keeping original aspect ratio) + report exact original dimensions
     val basePair by produceState<Pair<Bitmap, Pair<Int, Int>>?>(initialValue = null, key1 = activeUri) {
         value = withContext(Dispatchers.IO) {
             card.decodeOriginal(activeUri, maxLongEdge = 960)
         }
+        loadFailed = value == null
     }
 
     // Grade live preview through real C 3D LUT + halation + grain + analog effects on Dispatchers.IO
@@ -684,7 +687,7 @@ private fun ImportEditorScreen(
                     contentScale = ContentScale.Fit,
                 )
             } else {
-                Label("LOADING PREVIEW…", size = 11.sp, color = Look.Dim)
+                Label(if (loadFailed) "CAN'T OPEN THIS PHOTO" else "LOADING PREVIEW…", size = 11.sp, color = Look.Dim)
             }
             if (holdingBefore) {
                 Box(

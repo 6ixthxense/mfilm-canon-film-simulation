@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
@@ -97,6 +98,9 @@ class MainActivity : ComponentActivity() {
     }
     private val captureExecutor = Executors.newSingleThreadExecutor()
     private val histExecutor = Executors.newSingleThreadExecutor()
+    // saving imports takes seconds per photo: not on the queue the camera's shots wait in
+    private val importExecutor = Executors.newSingleThreadExecutor()
+    private var previewUseCase: Preview? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var soundPool: SoundPool? = null
     private var sfxShutter = 0
@@ -482,7 +486,7 @@ class MainActivity : ComponentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
         else askCamera.launch(Manifest.permission.CAMERA)
 
-        card.exportPrints()
+        if (!DevelopState.running) card.exportPrints()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -499,6 +503,15 @@ class MainActivity : ComponentActivity() {
             "prints" -> { ui.printsRoll = -1; ui.route = Route.PRINTS }
             "settings" -> ui.route = Route.SETTINGS
         }
+    }
+
+    // rotation is in configChanges: the activity and what's on screen stay, so the
+    // live view has to be told which way up the display now is
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        @Suppress("DEPRECATION")
+        previewUseCase?.targetRotation = windowManager.defaultDisplay.rotation
+        immersive()
     }
 
     private fun immersive() {
@@ -785,6 +798,7 @@ class MainActivity : ComponentActivity() {
                     }
                 })
                 val pv = pvb.build()
+                previewUseCase = pv
                 pv.setSurfaceProvider(preview.surfaceProvider)
 
                 val supportsRaw = ImageCapture.OUTPUT_FORMAT_RAW in
@@ -921,7 +935,7 @@ class MainActivity : ComponentActivity() {
                 if (loc != null && (best == null || loc.time > best.time)) best = loc
             }
             if (best != null) card.recordGps(fileNumber, best.latitude, best.longitude)
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(Card.TAG, "last location", t) }
     }
 
     private fun exportImportedPhotos(
@@ -937,9 +951,9 @@ class MainActivity : ComponentActivity() {
     ) {
         importing = true
         importProgress = "GRADING 1 OF ${uris.size}…"
-        captureExecutor.execute {
+        importExecutor.execute {
             try {
-                val saved = card.exportImportedBatch(
+                val failed = card.exportImportedBatch(
                     uris = uris,
                     filmIdx = filmIdx,
                     filmName = filmName,
@@ -952,15 +966,14 @@ class MainActivity : ComponentActivity() {
                 ) { done, total ->
                     runOnUiThread { importProgress = "SAVING $done OF $total…" }
                 }
+                val saved = uris.size - failed.size
+                val message = if (failed.isEmpty()) "Saved $saved photo${if (saved == 1) "" else "s"} to Pictures/M-Film"
+                    else "Saved $saved of ${uris.size}. Not saved: photo ${failed.joinToString()}"
                 runOnUiThread {
                     importing = false
                     importProgress = ""
-                    if (saved > 0) {
-                        DevelopState.status = "Saved $saved original-size photo${if (saved == 1) "" else "s"} ($filmName) to Pictures/M-Film"
-                        Toast.makeText(this, "Saved $saved photo${if (saved == 1) "" else "s"} to Pictures/M-Film", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this, "Could not export selected photos", Toast.LENGTH_SHORT).show()
-                    }
+                    DevelopState.status = if (failed.isEmpty()) "$message ($filmName, original size)" else message
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 }
             } catch (t: Throwable) {
                 Log.e(Card.TAG, "exportImportedPhotos", t)
@@ -1093,12 +1106,8 @@ class MainActivity : ComponentActivity() {
                     ui.route = Route.ROLL
                 }
             }
-            Native.EV_DEVELOPING -> if (a == 0) {
-                updateLabel()
-                card.exportPrints { n ->
-                    if (n > 0) runOnUiThread { Toast.makeText(this, "$n prints in Pictures/M-Film", Toast.LENGTH_LONG).show() }
-                }
-            }
+            // DevelopService exports the prints once it has finished them
+            Native.EV_DEVELOPING -> if (a == 0) updateLabel()
         }
     }
 
@@ -1191,7 +1200,7 @@ class MainActivity : ComponentActivity() {
                     break
                 }
             }
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(Card.TAG, "read lens specs", t) }
     }
 
     private fun playSound(id: Int) {

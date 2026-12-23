@@ -192,7 +192,7 @@ class Card(private val context: Context) {
         try {
             formatsFile.parentFile?.mkdirs()
             formatsFile.appendText("IMG_%04d=%d\n".format(Locale.US, fileNumber, fmt))
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(TAG, "record format", t) }
     }
 
     private fun lookupFormat(stem: String): Int {
@@ -209,7 +209,7 @@ class Card(private val context: Context) {
         lightLeakMode: Int,
         dustMode: Int,
         rebateBorder: Boolean,
-    ) {
+    ) = synchronized(exportLock) {
         val roll = parseLabRolls(Native.labRolls()).find { it.number == rollNo }
         val filmName = roll?.filmName ?: "M-FILM"
         val prints = parseRollPrints(Native.labRollPrints(rollNo)).filter {
@@ -218,8 +218,13 @@ class Card(private val context: Context) {
         for (item in prints) {
             val f = File(item.jpegPath)
             if (!f.exists()) continue
+            // a roll developed in several goes: only the prints that haven't had this yet
+            if (isFinished(f)) continue
             val fmt = lookupFormat(f.nameWithoutExtension)
-            if (fmt == 0 && lightLeakMode == 0 && dustMode == 0 && !rebateBorder) continue
+            if (fmt == 0 && lightLeakMode == 0 && dustMode == 0 && !rebateBorder) {
+                markFinished(f)
+                continue
+            }
             try {
                 val src = BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -238,11 +243,36 @@ class Card(private val context: Context) {
                     cur.recycle()
                     cur = framed
                 }
-                FileOutputStream(f).use { cur.compress(Bitmap.CompressFormat.JPEG, 93, it) }
+                // written beside the print and renamed over it, so an interrupted write can't break it
+                val tmp = File(f.parentFile, f.name + ".tmp")
+                FileOutputStream(tmp).use { cur.compress(Bitmap.CompressFormat.JPEG, 93, it) }
                 cur.recycle()
+                markFinished(tmp)
+                if (!tmp.renameTo(f)) Log.w(TAG, "postProcess ${f.name}: rename failed")
             } catch (t: Throwable) {
                 Log.w(TAG, "postProcess ${f.name}: ${t.message}")
             }
+        }
+    }
+
+    /** crop and effects are done: the mark from postProcessRollPrints, or the caption the gallery
+     * export writes (prints from before the mark). Developing a frame again writes a new file. */
+    private fun isFinished(f: File): Boolean = try {
+        val exif = ExifInterface(f.absolutePath)
+        exif.getAttribute(ExifInterface.TAG_SOFTWARE) == FINISHED_MARK ||
+            exif.getAttribute(ExifInterface.TAG_USER_COMMENT)?.startsWith("M-Film ·") == true
+    } catch (t: Throwable) {
+        Log.w(TAG, "exif ${f.name}: ${t.message}")
+        false
+    }
+
+    private fun markFinished(f: File) {
+        try {
+            val exif = ExifInterface(f.absolutePath)
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, FINISHED_MARK)
+            exif.saveAttributes()
+        } catch (t: Throwable) {
+            Log.w(TAG, "exif ${f.name}: ${t.message}")
         }
     }
 
@@ -250,7 +280,7 @@ class Card(private val context: Context) {
         try {
             gpsFile.parentFile?.mkdirs()
             gpsFile.appendText("IMG_%04d=%.6f,%.6f\n".format(Locale.US, fileNumber, lat, lon))
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(TAG, "record GPS", t) }
     }
 
     private fun lookupGps(stem: String): Pair<Double, Double>? {
@@ -391,8 +421,8 @@ class Card(private val context: Context) {
         dustMode: Int,
         rebateBorder: Boolean,
         onProgress: (Int, Int) -> Unit,
-    ): Int {
-        var saved = 0
+    ): List<Int> {
+        val failed = mutableListOf<Int>()      // 1-based positions in uris
         val safeFilm = filmName.replace(Regex("[^A-Za-z0-9 _-]"), "").trim().ifBlank { "Film" }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val folderName = "Imported $safeFilm"
@@ -409,6 +439,7 @@ class Card(private val context: Context) {
             ExifInterface.TAG_GPS_LONGITUDE_REF,
         )
         uris.forEachIndexed { idx, uri ->
+            var saved = false
             try {
                 val origExif = mutableMapOf<String, String>()
                 try {
@@ -418,12 +449,13 @@ class Card(private val context: Context) {
                             ex.getAttribute(tag)?.let { origExif[tag] = it }
                         }
                     }
-                } catch (_: Throwable) { }
+                } catch (t: Throwable) { Log.w(TAG, "import #$idx: reading EXIF", t) }
 
-                val decoded = decodeOriginal(uri, maxLongEdge = 0) ?: return@forEachIndexed
+                val decoded = decodeOriginal(uri, maxLongEdge = 0) ?: throw Exception("can't open the photo (or out of memory)")
                 var bmp = decoded.first
                 val seed = 7919 * (idx + 1) + filmIdx * 97
-                Native.gradeBitmap(bmp, filmIdx, pushEv, grainPct, halPct, seed)
+                // never save an ungraded photo under the film's name
+                check(Native.gradeBitmap(bmp, filmIdx, pushEv, grainPct, halPct, seed)) { "grading failed" }
                 if (lightLeakMode > 0 || dustMode > 0) {
                     applyAnalogEffects(bmp, seed, lightLeakMode, dustMode)
                 }
@@ -450,7 +482,7 @@ class Card(private val context: Context) {
                         outExif.setAttribute(ExifInterface.TAG_DATETIME, nowStr)
                     }
                     outExif.saveAttributes()
-                } catch (_: Throwable) { }
+                } catch (t: Throwable) { Log.w(TAG, "import #$idx: writing EXIF", t) }
 
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, "MFilm_${safeFilm.replace(' ', '_')}_${stamp}_%02d.jpg".format(idx + 1))
@@ -468,7 +500,7 @@ class Card(private val context: Context) {
                         values.clear()
                         values.put(MediaStore.Images.Media.IS_PENDING, 0)
                         resolver.update(outUri, values, null, null)
-                        saved++
+                        saved = true
                     } catch (t: Throwable) {
                         resolver.delete(outUri, null, null)
                         Log.e(TAG, "exportImportedBatch write", t)
@@ -478,9 +510,10 @@ class Card(private val context: Context) {
             } catch (t: Throwable) {
                 Log.e(TAG, "exportImportedBatch #$idx", t)
             }
+            if (!saved) failed += idx + 1
             onProgress(idx + 1, uris.size)
         }
-        return saved
+        return failed
     }
 
     fun saveWidgetCanister(filmIdx: Int, exposures: Int) {
@@ -491,7 +524,7 @@ class Card(private val context: Context) {
             widgetCanisterFile.parentFile?.mkdirs()
             FileOutputStream(widgetCanisterFile).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
             bmp.recycle()
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(TAG, "widget canister", t) }
     }
 
     // ---------------------------------------------------------------- the gallery
@@ -612,6 +645,7 @@ class Card(private val context: Context) {
     companion object {
         const val TAG = "mfilm"
         private val exportLock = Any()
+        private const val FINISHED_MARK = "M-Film finished"
 
         fun cropToAspect(src: Bitmap, fmt: Int): Bitmap {
             val w = src.width
