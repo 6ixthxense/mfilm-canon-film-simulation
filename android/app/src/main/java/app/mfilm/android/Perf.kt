@@ -9,7 +9,7 @@ import android.util.Log
  * own numbers, without a cable. Holds sizes and counts, never file names or places.
  */
 object Perf {
-    private const val KEEP = 80
+    private const val KEEP = 400
     private val lines = ArrayDeque<String>()
 
     fun now(): Long = SystemClock.elapsedRealtime()

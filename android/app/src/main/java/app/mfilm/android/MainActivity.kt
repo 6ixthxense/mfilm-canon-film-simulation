@@ -1125,6 +1125,8 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch { ui.rawBytes = withContext(Dispatchers.IO) { card.rawStorageBytes() } }
     }
 
+    private val widgetExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
     /** a scan of every roll's log, so off the main thread; the newest answer wins */
     private var pendingScan: Job? = null
 
@@ -1148,9 +1150,11 @@ class MainActivity : ComponentActivity() {
         updateFilmPreviewMatrix()
         if (entry != null && ui.film != lastWidgetFilm) {
             lastWidgetFilm = ui.film
-            card.saveWidgetCanister(entry.index, ui.exposures)
+            val exposures = ui.exposures
+            widgetExecutor.execute { card.saveWidgetCanister(entry.index, exposures) }
         }
-        MFilmWidget.updateAll(this, ui)
+        // one thread, so the canister is written before the widget reads it
+        widgetExecutor.execute { MFilmWidget.updateAll(applicationContext, ui) }
     }
 
     private fun updateFilmPreviewMatrix() {
@@ -1321,6 +1325,7 @@ class MainActivity : ComponentActivity() {
         halfFirst?.recycle()
         pendingDoubleBlend?.recycle()
         histExecutor.shutdownNow()
+        widgetExecutor.shutdown()
         soundPool?.release()
         soundPool = null
     }

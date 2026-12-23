@@ -204,13 +204,16 @@ fun DarkroomScreen(
     var reload by remember { mutableIntStateOf(0) }
     fun refreshLab() { reload++ }
 
-    LaunchedEffect(reload) {
+    var listed by remember { mutableStateOf(false) }
+    // one load for both reasons to reload, so the time recorded is that of one scan
+    LaunchedEffect(reload, DevelopState.running, importing) {
         val since = Perf.now()
         val (list, notes, bytes) = withContext(Dispatchers.IO) {
             Triple(parseLabRolls(Native.labRolls()), card.loadMemos(), card.rawStorageBytes())
         }
         Perf.record("darkroom list, ${list.size} rolls", since)
         rolls = list
+        listed = true
         memos = notes
         rawBytes = bytes
         if (selectedRoll < 0 || list.none { it.number == selectedRoll }) {
@@ -259,7 +262,6 @@ fun DarkroomScreen(
     }
 
     LaunchedEffect(DevelopState.running, importing) {
-        refreshLab()
         deleteAsk = false
         redevMode = false
         pickSwapFilm = false
@@ -379,7 +381,7 @@ fun DarkroomScreen(
             }
             if (rolls.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Label("No rolls on card · tap Import to develop gallery photos", size = 12.sp, color = SAFELIGHT_DIM)
+                    Label(if (listed) "No rolls on card · tap Import to develop gallery photos" else "LOADING…", size = 12.sp, color = SAFELIGHT_DIM)
                 }
             } else {
                 LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {

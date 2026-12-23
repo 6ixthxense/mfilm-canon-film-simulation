@@ -71,6 +71,10 @@ int mf_poll_event(int *what, int *a, int *b)
 /* ---------------------------------------------------------------- the camera's state */
 
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* fos_lab keeps unlocked statics, and the screens now read rolls on a background
+ * thread while the darkroom works. Lock order: engine, then this, then state. */
+static pthread_mutex_t lab_lock = PTHREAD_MUTEX_INITIALIZER;
 static int settings[FS_COUNT] = {
     [FS_HUD] = 1, [FS_LEDS] = 1, [FS_FOCUS] = 1, [FS_WIND] = 0,
     [FS_APKEYS] = 1, [FS_LENS_WIDE] = 6, [FS_FSTOP] = 9,
@@ -367,10 +371,6 @@ void mf_roll_info(int out[6], char *film, int film_size)
         snprintf(film, (size_t) film_size, "%s", known ? fos_films[r.film].name : "");
 }
 
-/* fos_lab keeps unlocked statics, and the screens now read rolls on a background
- * thread while the darkroom works. Lock order: engine, then this, then state. */
-static pthread_mutex_t lab_lock = PTHREAD_MUTEX_INITIALIZER;
-
 /* rolls the darkroom lists; past this, a scan drops some in directory order */
 #define MAX_ROLLS 256
 
@@ -483,7 +483,9 @@ int mf_roll_frames(char *out, int out_size)
     pthread_mutex_unlock(&state_lock);
     if (!loaded || shot <= 0) return 0;
     struct fos_lab_frame frames[64];
+    pthread_mutex_lock(&lab_lock);
     int n = fos_lab_frames(rno, frames, 64);
+    pthread_mutex_unlock(&lab_lock);
     if (n > shot) n = shot;
     int pos = 0;
     for (int i = 0; i < n && pos < out_size - 1; i++)
