@@ -9,6 +9,9 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.os.IBinder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -16,7 +19,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 object DevelopState {
     var running by mutableStateOf(false)
@@ -38,19 +40,17 @@ private data class DevJob(
     val targetFrame: Int,
     val grainPct: Int,
     val halPct: Int,
+    val generation: Int,
 )
 
 class DevelopService : Service() {
-    private val worker = Executors.newSingleThreadExecutor()
-    private val queue = ConcurrentLinkedQueue<DevJob>()
-    private val draining = AtomicBoolean(false)
-    @Volatile private var cancelled = false
+    private val main = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            cancelled = true
+            generation++
             queue.clear()
             DevelopState.queuedCount = 0
             stopSelf()
@@ -84,22 +84,26 @@ class DevelopService : Service() {
             startForeground(NOTIF_ID, notif)
         }
 
-        cancelled = false
-        queue.add(DevJob(rollNo, size, push, targetFrame, grainPct, halPct))
-        DevelopState.queuedCount = queue.size
-
-        if (draining.compareAndSet(false, true)) {
-            DevelopState.running = true
+        if (!DevelopState.running) {
             DevelopState.error = null
             DevelopState.status = null
+        }
+        queue.add(DevJob(rollNo, size, push, targetFrame, grainPct, halPct, generation))
+        DevelopState.queuedCount = queue.size
+        DevelopState.running = true
+        val mine = ++starts
 
-            worker.execute {
+        // one task per start, on one thread: a task with nothing left to do just finishes
+        val app = applicationContext
+        worker.execute {
                 var totalSaved = 0
                 try {
                     val bmp = Bitmap.createBitmap(180, 120, Bitmap.Config.ARGB_8888)
                     val out = IntArray(3)
-                    while (!cancelled) {
+                    while (true) {
                         val job = queue.poll() ?: break
+                        // Stop raises the generation: this job, and no later one, is off
+                        fun cancelled() = job.generation != generation
                         DevelopState.queuedCount = queue.size
                         DevelopState.rollNo = job.rollNo
                         DevelopState.doneFrames = 0
@@ -115,11 +119,19 @@ class DevelopService : Service() {
                         }
                         DevelopState.totalFrames = total
                         var lastPreviewMs = 0L
-                        while (!cancelled) {
+                        var frameSince = Perf.now()
+                        var frameDone = 0
+                        while (!cancelled()) {
                             val r = Native.devStep(120, out)
                             DevelopState.currentFrame = out[0]
                             DevelopState.doneFrames = out[1]
                             DevelopState.progress = out[2]
+                            if (out[1] != frameDone) {
+                                // skipped frames take no time worth listing
+                                if (Perf.now() - frameSince > 100) Perf.record("develop frame, size ${"SML"[job.size.coerceIn(0, 2)]}", frameSince)
+                                frameDone = out[1]
+                                frameSince = Perf.now()
+                            }
                             val now = System.currentTimeMillis()
                             if (r > 0 && now - lastPreviewMs > 250) {
                                 lastPreviewMs = now
@@ -136,51 +148,87 @@ class DevelopService : Service() {
                             }
                         }
                         Native.devClose()
-                        if (!cancelled) {
-                            val card = Card(this)
-                            val prefs = getSharedPreferences("MainActivity", MODE_PRIVATE)
-                            val lightLeak = prefs.getInt("light_leak_mode", 0)
-                            val dust = prefs.getInt("dust_mode", 0)
-                            val rebate = prefs.getBoolean("film_rebate", false)
-                            card.postProcessRollPrints(job.rollNo, job.targetFrame, lightLeak, dust, rebate)
-                            totalSaved += card.exportPrintsSync()
-                            val autoClean = prefs.getBoolean("auto_clean_raw", false)
-                            if (autoClean && job.targetFrame == 0) {
-                                val roll = parseLabRolls(Native.labRolls()).find { it.number == job.rollNo }
-                                if (roll != null && roll.isDeveloped && !roll.inCamera) {
-                                    card.cleanRawsForRoll(job.rollNo)
-                                }
+                        val card = Card(app)
+                        val prefs = app.getSharedPreferences("MainActivity", MODE_PRIVATE)
+                        // also after Stop, for the frames that did finish
+                        var since = Perf.now()
+                        finishPrints(app, card, job.rollNo, job.targetFrame)
+                        Perf.record("finish prints", since)
+                        if (cancelled()) continue
+                        since = Perf.now()
+                        totalSaved += card.exportPrintsSync()
+                        Perf.record("export prints", since)
+                        val autoClean = prefs.getBoolean("auto_clean_raw", false)
+                        if (autoClean && job.targetFrame == 0) {
+                            val roll = parseLabRolls(Native.labRolls()).find { it.number == job.rollNo }
+                            if (roll != null && roll.isDeveloped && !roll.inCamera) {
+                                card.cleanRawsForRoll(job.rollNo)
                             }
                         }
                     }
                     bmp.recycle()
-                    if (!cancelled && totalSaved > 0) {
+                    if (totalSaved > 0) {
                         DevelopState.status = "Saved $totalSaved photo${if (totalSaved == 1) "" else "s"} to Pictures/M-Film"
                     }
                 } catch (t: Throwable) {
                     DevelopState.error = t.message ?: "Error"
                 } finally {
                     Native.devClose()
-                    draining.set(false)
-                    DevelopState.queuedCount = queue.size
-                    DevelopState.running = false
-                    DevelopState.preview = null
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    // on the main thread, so a start that came in meanwhile is seen
+                    main.post {
+                        if (mine == starts) {
+                            DevelopState.queuedCount = 0
+                            DevelopState.running = false
+                            DevelopState.preview = null
+                        }
+                        stopSelf(startId)
+                    }
                 }
-            }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        cancelled = true
+        generation++
         queue.clear()
-        worker.shutdownNow()
         super.onDestroy()
     }
 
     companion object {
+        // one worker for the process: the darkroom session in the C code is global, so a
+        // new service must not start developing while an old one's job is still closing
+        private val worker = Executors.newSingleThreadExecutor()
+        private val queue = ConcurrentLinkedQueue<DevJob>()
+        @Volatile private var generation = 0
+        private var starts = 0              // jobs started, across service instances
+
+        /** At launch: finish (crop, effects) and export any print a job didn't get to, e.g. because
+         * the app was closed mid-roll. On the worker, so it never touches a print being developed. */
+        fun catchUp(context: Context) {
+            val app = context.applicationContext
+            worker.execute {
+                try {
+                    val card = Card(app)
+                    for (roll in parseLabRolls(Native.labRolls())) {
+                        if (roll.jpegs > 0) finishPrints(app, card, roll.number, 0)
+                    }
+                    card.exportPrintsSync()
+                } catch (t: Throwable) {
+                    Log.e(Card.TAG, "catch up", t)
+                }
+            }
+        }
+
+        private fun finishPrints(app: Context, card: Card, rollNo: Int, targetFrame: Int) {
+            val prefs = app.getSharedPreferences("MainActivity", MODE_PRIVATE)
+            card.postProcessRollPrints(
+                rollNo, targetFrame,
+                prefs.getInt("light_leak_mode", 0),
+                prefs.getInt("dust_mode", 0),
+                prefs.getBoolean("film_rebate", false),
+            )
+        }
+
         private const val NOTIF_ID = 42
         const val ACTION_STOP = "app.mfilm.android.STOP_DEV"
         const val EXTRA_ROLL = "roll"

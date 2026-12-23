@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
@@ -67,10 +68,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.lifecycleScope
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var card: Card
@@ -97,6 +104,10 @@ class MainActivity : ComponentActivity() {
     }
     private val captureExecutor = Executors.newSingleThreadExecutor()
     private val histExecutor = Executors.newSingleThreadExecutor()
+    // saving imports takes seconds per photo: not on the queue the camera's shots wait in
+    private val importExecutor = Executors.newSingleThreadExecutor()
+    private var previewUseCase: Preview? = null
+    private var histogramFailed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var soundPool: SoundPool? = null
     private var sfxShutter = 0
@@ -377,7 +388,7 @@ class MainActivity : ComponentActivity() {
                     initialRoll = ui.printsRoll,
                     onBack = { ui.route = Route.CAMERA },
                 )
-                Route.SETTINGS -> SettingsScreen(
+                Route.SETTINGS -> { LaunchedEffect(Unit) { refreshRawBytes() }; SettingsScreen(
                     ui = ui,
                     onToggleShooting = {
                         ui.singleShot = !ui.singleShot
@@ -461,20 +472,22 @@ class MainActivity : ComponentActivity() {
                         prefs.edit().putBoolean("auto_clean_raw", ui.autoCleanRaw).apply()
                     },
                     onCleanRaws = {
-                        val cleaned = card.cleanAllDevelopedRaws()
-                        ui.rawBytes = card.rawStorageBytes()
-                        Toast.makeText(
-                            this,
-                            if (cleaned > 0) "Cleaned $cleaned developed RAW files" else "No developed RAW files to clean",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        lifecycleScope.launch {
+                            val cleaned = withContext(Dispatchers.IO) { card.cleanAllDevelopedRaws() }
+                            refreshRawBytes()
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (cleaned > 0) "Cleaned $cleaned developed RAW files" else "No developed RAW files to clean",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     },
                     onToggleHand = {
                         ui.leftHanded = !ui.leftHanded
                         prefs.edit().putBoolean("left_handed", ui.leftHanded).apply()
                     },
                     onBack = { ui.route = Route.CAMERA },
-                )
+                ) }
             }
         }
         applyRouteFromIntent(intent)
@@ -482,7 +495,7 @@ class MainActivity : ComponentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
         else askCamera.launch(Manifest.permission.CAMERA)
 
-        card.exportPrints()
+        DevelopService.catchUp(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -499,6 +512,15 @@ class MainActivity : ComponentActivity() {
             "prints" -> { ui.printsRoll = -1; ui.route = Route.PRINTS }
             "settings" -> ui.route = Route.SETTINGS
         }
+    }
+
+    // rotation is in configChanges: the activity and what's on screen stay, so the
+    // live view has to be told which way up the display now is
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        @Suppress("DEPRECATION")
+        previewUseCase?.targetRotation = windowManager.defaultDisplay.rotation
+        immersive()
     }
 
     private fun immersive() {
@@ -785,6 +807,7 @@ class MainActivity : ComponentActivity() {
                     }
                 })
                 val pv = pvb.build()
+                previewUseCase = pv
                 pv.setSurfaceProvider(preview.surfaceProvider)
 
                 val supportsRaw = ImageCapture.OUTPUT_FORMAT_RAW in
@@ -921,7 +944,7 @@ class MainActivity : ComponentActivity() {
                 if (loc != null && (best == null || loc.time > best.time)) best = loc
             }
             if (best != null) card.recordGps(fileNumber, best.latitude, best.longitude)
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(Card.TAG, "last location", t) }
     }
 
     private fun exportImportedPhotos(
@@ -937,9 +960,9 @@ class MainActivity : ComponentActivity() {
     ) {
         importing = true
         importProgress = "GRADING 1 OF ${uris.size}…"
-        captureExecutor.execute {
+        importExecutor.execute {
             try {
-                val saved = card.exportImportedBatch(
+                val failed = card.exportImportedBatch(
                     uris = uris,
                     filmIdx = filmIdx,
                     filmName = filmName,
@@ -952,15 +975,14 @@ class MainActivity : ComponentActivity() {
                 ) { done, total ->
                     runOnUiThread { importProgress = "SAVING $done OF $total…" }
                 }
+                val saved = uris.size - failed.size
+                val message = if (failed.isEmpty()) "Saved $saved photo${if (saved == 1) "" else "s"} to Pictures/M-Film"
+                    else "Saved $saved of ${uris.size}. Not saved: photo ${failed.joinToString()}"
                 runOnUiThread {
                     importing = false
                     importProgress = ""
-                    if (saved > 0) {
-                        DevelopState.status = "Saved $saved original-size photo${if (saved == 1) "" else "s"} ($filmName) to Pictures/M-Film"
-                        Toast.makeText(this, "Saved $saved photo${if (saved == 1) "" else "s"} to Pictures/M-Film", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this, "Could not export selected photos", Toast.LENGTH_SHORT).show()
-                    }
+                    DevelopState.status = if (failed.isEmpty()) "$message ($filmName, original size)" else message
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 }
             } catch (t: Throwable) {
                 Log.e(Card.TAG, "exportImportedPhotos", t)
@@ -1093,13 +1115,24 @@ class MainActivity : ComponentActivity() {
                     ui.route = Route.ROLL
                 }
             }
-            Native.EV_DEVELOPING -> if (a == 0) {
-                updateLabel()
-                card.exportPrints { n ->
-                    if (n > 0) runOnUiThread { Toast.makeText(this, "$n prints in Pictures/M-Film", Toast.LENGTH_LONG).show() }
-                }
-            }
+            // DevelopService exports the prints once it has finished them
+            Native.EV_DEVELOPING -> if (a == 0) updateLabel()
         }
+    }
+
+    /** lists and sizes every RAW on the card, so only for Settings, and off the main thread */
+    private fun refreshRawBytes() {
+        lifecycleScope.launch { ui.rawBytes = withContext(Dispatchers.IO) { card.rawStorageBytes() } }
+    }
+
+    private val widgetExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** a scan of every roll's log, so off the main thread; the newest answer wins */
+    private var pendingScan: Job? = null
+
+    private fun refreshPendingRolls() {
+        pendingScan?.cancel()
+        pendingScan = lifecycleScope.launch { ui.pendingRolls = withContext(Dispatchers.IO) { Native.pendingRolls() } }
     }
 
     /** the roll, for the screen (Ui.kt) */
@@ -1113,14 +1146,15 @@ class MainActivity : ComponentActivity() {
         ui.rollNumber = roll[5]
         val entry = if (ui.loaded) filmCatalog.firstOrNull { it.name == ui.film } else null
         ui.isBwFilm = entry?.group == 2
-        ui.pendingRolls = Native.pendingRolls()
-        ui.rawBytes = card.rawStorageBytes()
+        refreshPendingRolls()
         updateFilmPreviewMatrix()
         if (entry != null && ui.film != lastWidgetFilm) {
             lastWidgetFilm = ui.film
-            card.saveWidgetCanister(entry.index, ui.exposures)
+            val exposures = ui.exposures
+            widgetExecutor.execute { card.saveWidgetCanister(entry.index, exposures) }
         }
-        MFilmWidget.updateAll(this, ui)
+        // one thread, so the canister is written before the widget reads it
+        widgetExecutor.execute { MFilmWidget.updateAll(applicationContext, ui) }
     }
 
     private fun updateFilmPreviewMatrix() {
@@ -1191,7 +1225,7 @@ class MainActivity : ComponentActivity() {
                     break
                 }
             }
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(Card.TAG, "read lens specs", t) }
     }
 
     private fun playSound(id: Int) {
@@ -1243,7 +1277,10 @@ class MainActivity : ComponentActivity() {
                                 ui.histogram = norm
                                 ui.highlightClipped = isClip
                             }
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            // this runs several times a second: once is enough in the log
+                            if (!histogramFailed) Log.w(Card.TAG, "histogram", t)
+                            histogramFailed = true
                             runCatching { bmp.recycle() }
                         }
                     }
@@ -1288,6 +1325,7 @@ class MainActivity : ComponentActivity() {
         halfFirst?.recycle()
         pendingDoubleBlend?.recycle()
         histExecutor.shutdownNow()
+        widgetExecutor.shutdown()
         soundPool?.release()
         soundPool = null
     }

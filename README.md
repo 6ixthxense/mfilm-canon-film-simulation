@@ -111,6 +111,10 @@ Colour negative, slide, black & white, and cine film across four shelves.
 
 **[View all 68 film stocks on the same reference photo →](FILMS.md)**
 
+<!-- film-states:start -->
+**None of the 68 film stocks is measured against the real film yet.** 65 are in the style of their film and not measured yet. 2 (Kodak HIE Infrared, Rollei Infrared 400) are impressions of infrared film: a Canon with its infrared filter in place does not record what that film does. 1 (CineStill 400T) is M-Film's own and stands for no real film. A film stock counts as measured when its colour and tone come within the pass marks of a lab scan of a roll of the real film, shot beside a Canon: [how a film stock becomes measured](docs/paired-shot.md). [Every film stock's state →](FILMS.md)
+<!-- film-states:end -->
+
 ---
 
 ## Download & Build
