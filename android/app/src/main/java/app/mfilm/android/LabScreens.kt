@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -199,12 +200,40 @@ fun DarkroomScreen(
         return RECIPE_STEPS[(idx + 1) % RECIPE_STEPS.size]
     }
 
-    fun refreshLab() {
-        rolls = parseLabRolls(Native.labRolls())
-        memos = card.loadMemos()
-        rawBytes = card.rawStorageBytes()
-        if (selectedRoll < 0 || rolls.none { it.number == selectedRoll }) {
-            selectedRoll = rolls.firstOrNull { it.isWaiting }?.number ?: rolls.firstOrNull()?.number ?: -1
+    // the card is read off the main thread; a newer reload cancels the one before it
+    var reload by remember { mutableIntStateOf(0) }
+    fun refreshLab() { reload++ }
+
+    LaunchedEffect(reload) {
+        val since = Perf.now()
+        val (list, notes, bytes) = withContext(Dispatchers.IO) {
+            Triple(parseLabRolls(Native.labRolls()), card.loadMemos(), card.rawStorageBytes())
+        }
+        Perf.record("darkroom list, ${list.size} rolls", since)
+        rolls = list
+        memos = notes
+        rawBytes = bytes
+        if (selectedRoll < 0 || list.none { it.number == selectedRoll }) {
+            selectedRoll = list.firstOrNull { it.isWaiting }?.number ?: list.firstOrNull()?.number ?: -1
+        }
+    }
+
+    // deleting and re-developing: one at a time, and finished even if the screen is left
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    fun labAction(work: () -> Unit, then: () -> Unit = {}) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            withContext(NonCancellable) {
+                try {
+                    withContext(Dispatchers.IO) { work() }
+                    then()
+                } finally {
+                    busy = false
+                    refreshLab()
+                }
+            }
         }
     }
 
@@ -394,7 +423,10 @@ fun DarkroomScreen(
 
                 val sel = rolls.find { it.number == selectedRoll }
                 if (sel != null) {
-                    val hasRaws = remember(sel.number, rolls) { Native.labHasRaws(sel.number) }
+                    val hasRaws by produceState(false, sel.number, rolls) {
+                        value = false
+                        value = withContext(Dispatchers.IO) { Native.labHasRaws(sel.number) }
+                    }
                     Spacer(Modifier.height(10.dp))
                     if (deleteAsk && !sel.inCamera) {
                         Row(
@@ -407,22 +439,19 @@ fun DarkroomScreen(
                         ) {
                             if (sel.isDeveloped || sel.jpegs > 0) {
                                 Key("Del prints", color = SAFELIGHT) {
-                                    Native.labDelete(sel.number, false)
                                     deleteAsk = false
-                                    refreshLab()
+                                    labAction({ Native.labDelete(sel.number, false) })
                                 }
                             }
                             if (hasRaws && (sel.isDeveloped || sel.jpegs > 0)) {
                                 Key("Del RAW", color = SAFELIGHT) {
-                                    card.cleanRawsForRoll(sel.number)
                                     deleteAsk = false
-                                    refreshLab()
+                                    labAction({ card.cleanRawsForRoll(sel.number) })
                                 }
                             }
                             Key("Del all", color = Look.Amber) {
-                                Native.labDelete(sel.number, true)
                                 deleteAsk = false
-                                refreshLab()
+                                labAction({ Native.labDelete(sel.number, true) })
                             }
                             Key("Cancel", color = SAFELIGHT_DIM) { deleteAsk = false }
                         }
@@ -491,14 +520,21 @@ fun DarkroomScreen(
                                             .clickable {
                                                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                                 if (redevMode) {
-                                                    Native.labDelete(sel.number, false)
-                                                    if (swapFilmIdx >= 0 && swapFilmIdx != sel.filmIdx) {
-                                                        Native.labSetFilm(sel.number, swapFilmIdx)
-                                                    }
+                                                    val roll = sel.number
+                                                    val newFilm = swapFilmIdx.takeIf { it >= 0 && it != sel.filmIdx }
+                                                    val size = printSize
+                                                    val push = pushStops
+                                                    val grain = grainPct
+                                                    val halation = halPct
                                                     redevMode = false
                                                     swapFilmIdx = -1
+                                                    labAction({
+                                                        Native.labDelete(roll, false)
+                                                        if (newFilm != null) Native.labSetFilm(roll, newFilm)
+                                                    }) { onDevelop(roll, size, push, grain, halation) }
+                                                } else if (!busy) {
+                                                    onDevelop(sel.number, printSize, pushStops, grainPct, halPct)
                                                 }
-                                                onDevelop(sel.number, printSize, pushStops, grainPct, halPct)
                                             }
                                             .padding(horizontal = 10.dp),
                                         contentAlignment = Alignment.Center,
@@ -581,9 +617,11 @@ private fun ImportEditorScreen(
 
     // Decode preview-sized upright copy (keeping original aspect ratio) + report exact original dimensions
     val basePair by produceState<Pair<Bitmap, Pair<Int, Int>>?>(initialValue = null, key1 = activeUri) {
+        val since = Perf.now()
         value = withContext(Dispatchers.IO) {
             card.decodeOriginal(activeUri, maxLongEdge = 960)
         }
+        value?.second?.let { Perf.record("preview open ${it.first}x${it.second}", since) }
         loadFailed = value == null
     }
 
@@ -599,7 +637,9 @@ private fun ImportEditorScreen(
             // same ratio as the preview is smaller. Scale it here so the preview shows what gets saved.
             val fullW = basePair?.second?.first ?: base.width
             val previewGrain = (grainPct * minOf(1f, base.width.toFloat() / fullW)).roundToInt()
+            val since = Perf.now()
             Native.gradeBitmap(copy, filmIdx, pushEv, previewGrain, halPct, seed)
+            Perf.record("preview grade ${copy.width}x${copy.height}", since)
             if (lightLeak > 0 || dust > 0) {
                 Card.applyAnalogEffects(copy, seed, lightLeak, dust)
             }
@@ -678,7 +718,8 @@ private fun ImportEditorScreen(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            val shown = if (holdingBefore) basePair?.first else (gradedBmp ?: basePair?.first)
+            // not the photo before this one when this one can't be opened
+            val shown = if (loadFailed) null else if (holdingBefore) basePair?.first else (gradedBmp ?: basePair?.first)
             if (shown != null) {
                 Image(
                     shown.asImageBitmap(),
@@ -881,17 +922,30 @@ fun PrintsScreen(initialRoll: Int, onBack: () -> Unit) {
     var prints by remember { mutableStateOf<List<PrintItem>>(emptyList()) }
     var lightboxIdx by remember { mutableIntStateOf(-1) }
 
+    var rollsLoaded by remember { mutableStateOf(false) }
+    var loadingPrints by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
-        rolls = parseLabRolls(Native.labRolls()).filter { it.jpegs > 0 || it.isDeveloped }
+        rolls = withContext(Dispatchers.IO) { parseLabRolls(Native.labRolls()).filter { it.jpegs > 0 || it.isDeveloped } }
         if (rollNo <= 0) rollNo = rolls.firstOrNull()?.number ?: -1
+        rollsLoaded = true
     }
 
     LaunchedEffect(rollNo) {
-        prints = if (rollNo > 0) parseRollPrints(Native.labRollPrints(rollNo)).filter { it.jpegPath.isNotBlank() } else emptyList()
+        // never the last roll's pictures under this roll's number
+        prints = emptyList()
+        lightboxIdx = -1
+        loadingPrints = true
+        val since = Perf.now()
+        prints = withContext(Dispatchers.IO) {
+            if (rollNo > 0) parseRollPrints(Native.labRollPrints(rollNo)).filter { it.jpegPath.isNotBlank() } else emptyList()
+        }
+        Perf.record("prints list, ${prints.size} frames", since)
+        loadingPrints = false
     }
 
     val scope = rememberCoroutineScope()
-    val memos = remember { Card(context).loadMemos() }
+    val memos by produceState(emptyMap<Int, String>()) { value = withContext(Dispatchers.IO) { Card(context).loadMemos() } }
     val currentRoll = rolls.find { it.number == rollNo }
     val currentMemo = memos[rollNo]
 
@@ -966,7 +1020,7 @@ fun PrintsScreen(initialRoll: Int, onBack: () -> Unit) {
 
         if (prints.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Label("No developed prints yet", size = 13.sp, color = Look.Dim)
+                Label(if (!rollsLoaded || loadingPrints) "LOADING…" else "No developed prints yet", size = 13.sp, color = Look.Dim)
             }
         } else {
             LazyVerticalGrid(
@@ -1349,6 +1403,12 @@ fun SettingsScreen(
             SettingRow("AUTO-CLEAN RAW", if (ui.autoCleanRaw) "ON (AFTER DEV)" else "OFF", onToggleAutoClean)
             SettingRow("RAW STORAGE", "${formatMb(ui.rawBytes)} · TAP TO CLEAN", onCleanRaws)
             SettingRow("LANDSCAPE GRIP", if (ui.leftHanded) "LEFT-HANDED" else "RIGHT-HANDED", onToggleHand)
+            val context = LocalContext.current
+            SettingRow("TIMINGS", "TAP TO COPY") {
+                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("M-Film timings", Perf.report()))
+                android.widget.Toast.makeText(context, "Timings copied", android.widget.Toast.LENGTH_SHORT).show()
+            }
 
             Spacer(Modifier.height(20.dp))
             Label("M-FILM FOR ANDROID  ·  GPL-2.0", size = 11.sp, color = Look.Dim)

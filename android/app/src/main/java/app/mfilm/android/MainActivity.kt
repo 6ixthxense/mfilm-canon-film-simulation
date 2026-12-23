@@ -68,10 +68,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.lifecycleScope
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var card: Card
@@ -382,7 +388,7 @@ class MainActivity : ComponentActivity() {
                     initialRoll = ui.printsRoll,
                     onBack = { ui.route = Route.CAMERA },
                 )
-                Route.SETTINGS -> SettingsScreen(
+                Route.SETTINGS -> { LaunchedEffect(Unit) { refreshRawBytes() }; SettingsScreen(
                     ui = ui,
                     onToggleShooting = {
                         ui.singleShot = !ui.singleShot
@@ -466,20 +472,22 @@ class MainActivity : ComponentActivity() {
                         prefs.edit().putBoolean("auto_clean_raw", ui.autoCleanRaw).apply()
                     },
                     onCleanRaws = {
-                        val cleaned = card.cleanAllDevelopedRaws()
-                        ui.rawBytes = card.rawStorageBytes()
-                        Toast.makeText(
-                            this,
-                            if (cleaned > 0) "Cleaned $cleaned developed RAW files" else "No developed RAW files to clean",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        lifecycleScope.launch {
+                            val cleaned = withContext(Dispatchers.IO) { card.cleanAllDevelopedRaws() }
+                            refreshRawBytes()
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (cleaned > 0) "Cleaned $cleaned developed RAW files" else "No developed RAW files to clean",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     },
                     onToggleHand = {
                         ui.leftHanded = !ui.leftHanded
                         prefs.edit().putBoolean("left_handed", ui.leftHanded).apply()
                     },
                     onBack = { ui.route = Route.CAMERA },
-                )
+                ) }
             }
         }
         applyRouteFromIntent(intent)
@@ -1112,6 +1120,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** lists and sizes every RAW on the card, so only for Settings, and off the main thread */
+    private fun refreshRawBytes() {
+        lifecycleScope.launch { ui.rawBytes = withContext(Dispatchers.IO) { card.rawStorageBytes() } }
+    }
+
+    /** a scan of every roll's log, so off the main thread; the newest answer wins */
+    private var pendingScan: Job? = null
+
+    private fun refreshPendingRolls() {
+        pendingScan?.cancel()
+        pendingScan = lifecycleScope.launch { ui.pendingRolls = withContext(Dispatchers.IO) { Native.pendingRolls() } }
+    }
+
     /** the roll, for the screen (Ui.kt) */
     private fun updateLabel() {
         ui.film = Native.rollInfo(roll)
@@ -1123,8 +1144,7 @@ class MainActivity : ComponentActivity() {
         ui.rollNumber = roll[5]
         val entry = if (ui.loaded) filmCatalog.firstOrNull { it.name == ui.film } else null
         ui.isBwFilm = entry?.group == 2
-        ui.pendingRolls = Native.pendingRolls()
-        ui.rawBytes = card.rawStorageBytes()
+        refreshPendingRolls()
         updateFilmPreviewMatrix()
         if (entry != null && ui.film != lastWidgetFilm) {
             lastWidgetFilm = ui.film

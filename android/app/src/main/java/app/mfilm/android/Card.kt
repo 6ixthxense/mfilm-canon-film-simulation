@@ -440,6 +440,13 @@ class Card(private val context: Context) {
         )
         uris.forEachIndexed { idx, uri ->
             var saved = false
+            var since = Perf.now()
+            var size = ""
+            // each step of saving one photo, for Settings > TIMINGS
+            fun lap(step: String) {
+                Perf.record("save $step $size", since)
+                since = Perf.now()
+            }
             try {
                 val origExif = mutableMapOf<String, String>()
                 try {
@@ -453,9 +460,12 @@ class Card(private val context: Context) {
 
                 val decoded = decodeOriginal(uri, maxLongEdge = 0) ?: throw Exception("can't open the photo (or out of memory)")
                 var bmp = decoded.first
+                size = "${bmp.width}x${bmp.height}"
+                lap("decode")
                 val seed = 7919 * (idx + 1) + filmIdx * 97
                 // never save an ungraded photo under the film's name
                 check(Native.gradeBitmap(bmp, filmIdx, pushEv, grainPct, halPct, seed)) { "grading failed" }
+                lap("grade")
                 if (lightLeakMode > 0 || dustMode > 0) {
                     applyAnalogEffects(bmp, seed, lightLeakMode, dustMode)
                 }
@@ -468,6 +478,7 @@ class Card(private val context: Context) {
                 val tmp = File(context.cacheDir, "import_${stamp}_${idx + 1}.jpg")
                 FileOutputStream(tmp).use { bmp.compress(Bitmap.CompressFormat.JPEG, 94, it) }
                 bmp.recycle()
+                lap("effects+encode")
 
                 try {
                     val outExif = ExifInterface(tmp.absolutePath)
@@ -501,6 +512,7 @@ class Card(private val context: Context) {
                         values.put(MediaStore.Images.Media.IS_PENDING, 0)
                         resolver.update(outUri, values, null, null)
                         saved = true
+                        lap("gallery")
                     } catch (t: Throwable) {
                         resolver.delete(outUri, null, null)
                         Log.e(TAG, "exportImportedBatch write", t)

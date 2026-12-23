@@ -119,11 +119,19 @@ class DevelopService : Service() {
                         }
                         DevelopState.totalFrames = total
                         var lastPreviewMs = 0L
+                        var frameSince = Perf.now()
+                        var frameDone = 0
                         while (!cancelled()) {
                             val r = Native.devStep(120, out)
                             DevelopState.currentFrame = out[0]
                             DevelopState.doneFrames = out[1]
                             DevelopState.progress = out[2]
+                            if (out[1] != frameDone) {
+                                // skipped frames take no time worth listing
+                                if (Perf.now() - frameSince > 100) Perf.record("develop frame, size ${"SML"[job.size.coerceIn(0, 2)]}", frameSince)
+                                frameDone = out[1]
+                                frameSince = Perf.now()
+                            }
                             val now = System.currentTimeMillis()
                             if (r > 0 && now - lastPreviewMs > 250) {
                                 lastPreviewMs = now
@@ -143,9 +151,13 @@ class DevelopService : Service() {
                         val card = Card(app)
                         val prefs = app.getSharedPreferences("MainActivity", MODE_PRIVATE)
                         // also after Stop, for the frames that did finish
+                        var since = Perf.now()
                         finishPrints(app, card, job.rollNo, job.targetFrame)
+                        Perf.record("finish prints", since)
                         if (cancelled()) continue
+                        since = Perf.now()
                         totalSaved += card.exportPrintsSync()
+                        Perf.record("export prints", since)
                         val autoClean = prefs.getBoolean("auto_clean_raw", false)
                         if (autoClean && job.targetFrame == 0) {
                             val roll = parseLabRolls(Native.labRolls()).find { it.number == job.rollNo }
