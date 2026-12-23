@@ -367,10 +367,13 @@ void mf_roll_info(int out[6], char *film, int film_size)
         snprintf(film, (size_t) film_size, "%s", known ? fos_films[r.film].name : "");
 }
 
+/* rolls the darkroom lists; past this, a scan drops some in directory order */
+#define MAX_ROLLS 256
+
 int mf_pending_rolls(void)
 {
-    struct fos_lab_roll rolls[32];
-    int n = fos_lab_scan(rolls, 32);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int n = fos_lab_scan(rolls, MAX_ROLLS);
     int count = 0;
     for (int i = 0; i < n; i++)
     {
@@ -513,8 +516,8 @@ int mf_lab_rolls(char *out, int out_size)
 {
     if (!out || out_size <= 0) return 0;
     out[0] = 0;
-    struct fos_lab_roll rolls[32];
-    int n = fos_lab_scan(rolls, 32);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int n = fos_lab_scan(rolls, MAX_ROLLS);
     int pos = 0;
     for (int i = 0; i < n && pos < out_size - 1; i++)
     {
@@ -533,8 +536,8 @@ int mf_lab_roll_prints(int roll_no, char *out, int out_size)
 {
     if (!out || out_size <= 0) return 0;
     out[0] = 0;
-    struct fos_lab_roll rolls[32];
-    int nrolls = fos_lab_scan(rolls, 32);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int nrolls = fos_lab_scan(rolls, MAX_ROLLS);
     int film_idx = -1;
     for (int i = 0; i < nrolls; i++)
         if (rolls[i].number == roll_no) { film_idx = rolls[i].film; break; }
@@ -732,8 +735,8 @@ static int dev_open(int roll_no, int size, int push_stops, int target_frame)
     fos_lab_cache_dir(cache, sizeof(cache));
     fos_dev_cache(cache);
 
-    struct fos_lab_roll rolls[32];
-    int nrolls = fos_lab_scan(rolls, 32);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int nrolls = fos_lab_scan(rolls, MAX_ROLLS);
     int film = -1;
     for (int i = 0; i < nrolls; i++)
         if (rolls[i].number == roll_no) { film = rolls[i].film; break; }
