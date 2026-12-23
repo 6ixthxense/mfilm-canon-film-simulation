@@ -2874,6 +2874,12 @@ static int dev_step(struct fos_dev *d, int budget_ms)
 {
     int t0 = fos_port_ms(), cap = fos_port_dev_cap(), slices = 0;
     const int W = FOS_PRINT_W, H = FOS_PRINT_H, N = W * H;
+#ifdef FOS_DEV_RAWIN
+    /* on the phone the import editor grades between two steps, with its own film's
+     * table: take this frame's table back before going on with it */
+    if (d->stage > ST_DECODE && d->stage < ST_DONE && !(tables_ready() && table_load(d->look, d->film)))
+        return fail(d, "no colour table for this film on the card");
+#endif
     for (;;)
     {
         int now = fos_port_ms();

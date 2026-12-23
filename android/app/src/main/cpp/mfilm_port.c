@@ -668,18 +668,45 @@ void mf_dev_set_recipe(int grain_pct, int hal_pct)
     dk_hal = fos_clamp(hal_pct, 0, 200);
 }
 
+/* The developing engine has one film table and one thread pool, shared by the
+ * darkroom (DevelopService) and the import editor's grading, so one of them is in
+ * it at a time. A ticket lock: the darkroom takes it again straight after each
+ * step, and a plain mutex would let it keep the editor waiting. */
+static pthread_mutex_t engine_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t engine_cv = PTHREAD_COND_INITIALIZER;
+static unsigned engine_next, engine_serving;
+
+static void engine_lock(void)
+{
+    pthread_mutex_lock(&engine_mtx);
+    unsigned ticket = engine_next++;
+    while (ticket != engine_serving) pthread_cond_wait(&engine_cv, &engine_mtx);
+    pthread_mutex_unlock(&engine_mtx);
+}
+
+static void engine_unlock(void)
+{
+    pthread_mutex_lock(&engine_mtx);
+    engine_serving++;
+    pthread_cond_broadcast(&engine_cv);
+    pthread_mutex_unlock(&engine_mtx);
+}
+
 int mf_grade_rgba(uint32_t *rgba, int w, int h, int stride_px, int film,
                   float push_ev, int grain_pct, int hal_pct, unsigned seed)
 {
     char cache[64];
+    engine_lock();
     fos_lab_cache_dir(cache, sizeof(cache));
     fos_dev_cache(cache);
-    return fos_dev_grade_rgba(rgba, w, h, stride_px, film, push_ev, grain_pct, hal_pct, seed);
+    int ok = fos_dev_grade_rgba(rgba, w, h, stride_px, film, push_ev, grain_pct, hal_pct, seed);
+    engine_unlock();
+    return ok;
 }
 
 const char *mf_dev_error(void) { return dk_err; }
 
-void mf_dev_close(void)
+static void dev_close(void)
 {
     if (dk_dev) { fos_dev_free(dk_dev); dk_dev = 0; }
     fos_dev_release();
@@ -689,9 +716,16 @@ void mf_dev_close(void)
     dk_target = 0;
 }
 
-int mf_dev_open(int roll_no, int size, int push_stops, int target_frame)
+void mf_dev_close(void)
 {
-    mf_dev_close();
+    engine_lock();
+    dev_close();
+    engine_unlock();
+}
+
+static int dev_open(int roll_no, int size, int push_stops, int target_frame)
+{
+    dev_close();
     dk_failed = 0;
     dk_err[0] = 0;
     char cache[64];
@@ -719,12 +753,20 @@ int mf_dev_open(int roll_no, int size, int push_stops, int target_frame)
         if (dk_frames[i].when[0] && (!first || strcmp(dk_frames[i].when, first) < 0)) first = dk_frames[i].when;
     if (fos_lab_dcim_dir(dk_dcim, sizeof(dk_dcim), roll_no, film, first) < 0) dk_dcim[0] = 0;
 
-    /* wait if a CR2/DNG is still being written on the card */
-    for (int w = 0; cr2_pending > 0 && w < 10000; w += 100) sleep_ms(100);
     return dk_target > 0 ? 1 : dk_nframes;
 }
 
-int mf_dev_step(int budget_ms, int out[3])
+int mf_dev_open(int roll_no, int size, int push_stops, int target_frame)
+{
+    /* wait if a CR2/DNG is still being written on the card (outside the lock) */
+    for (int w = 0; cr2_pending > 0 && w < 10000; w += 100) sleep_ms(100);
+    engine_lock();
+    int n = dev_open(roll_no, size, push_stops, target_frame);
+    engine_unlock();
+    return n;
+}
+
+static int dev_step_one(int budget_ms, int out[3])
 {
     out[0] = 0; out[1] = dk_done; out[2] = 0;
     if (!dk_dev)
@@ -781,7 +823,7 @@ int mf_dev_step(int budget_ms, int out[3])
             fos_dev_sheet(sheet_path, dk_film, pp, dk_nframes);
             out[1] = dk_done;
             int all_failed = dk_failed > 0 && dk_failed >= dk_done;
-            mf_dev_close();
+            dev_close();
             post_event(MF_EV_DEVELOPING, 0, 0);
             return all_failed ? -1 : 0;
         }
@@ -810,7 +852,15 @@ int mf_dev_step(int budget_ms, int out[3])
     return 1;
 }
 
-int mf_dev_preview_bmp(uint32_t *argb, int w, int h)
+int mf_dev_step(int budget_ms, int out[3])
+{
+    engine_lock();
+    int r = dev_step_one(budget_ms, out);
+    engine_unlock();
+    return r;
+}
+
+static int dev_preview_bmp(uint32_t *argb, int w, int h)
 {
     if (!dk_dev || w <= 0 || h <= 0) return 0;
     uint8_t *lum = malloc((size_t) w * h);
@@ -829,6 +879,14 @@ int mf_dev_preview_bmp(uint32_t *argb, int w, int h)
         }
     }
     free(lum);
+    return ok;
+}
+
+int mf_dev_preview_bmp(uint32_t *argb, int w, int h)
+{
+    engine_lock();
+    int ok = dev_preview_bmp(argb, w, h);
+    engine_unlock();
     return ok;
 }
 
