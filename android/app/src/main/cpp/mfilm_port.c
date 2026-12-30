@@ -71,6 +71,10 @@ int mf_poll_event(int *what, int *a, int *b)
 /* ---------------------------------------------------------------- the camera's state */
 
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* fos_lab keeps unlocked statics, and the screens now read rolls on a background
+ * thread while the darkroom works. Lock order: engine, then this, then state. */
+static pthread_mutex_t lab_lock = PTHREAD_MUTEX_INITIALIZER;
 static int settings[FS_COUNT] = {
     [FS_HUD] = 1, [FS_LEDS] = 1, [FS_FOCUS] = 1, [FS_WIND] = 0,
     [FS_APKEYS] = 1, [FS_LENS_WIDE] = 6, [FS_FSTOP] = 9,
@@ -367,10 +371,13 @@ void mf_roll_info(int out[6], char *film, int film_size)
         snprintf(film, (size_t) film_size, "%s", known ? fos_films[r.film].name : "");
 }
 
-int mf_pending_rolls(void)
+/* rolls the darkroom lists; past this, a scan drops some in directory order */
+#define MAX_ROLLS 256
+
+static int pending_rolls_unlocked(void)
 {
-    struct fos_lab_roll rolls[32];
-    int n = fos_lab_scan(rolls, 32);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int n = fos_lab_scan(rolls, MAX_ROLLS);
     int count = 0;
     for (int i = 0; i < n; i++)
     {
@@ -476,7 +483,9 @@ int mf_roll_frames(char *out, int out_size)
     pthread_mutex_unlock(&state_lock);
     if (!loaded || shot <= 0) return 0;
     struct fos_lab_frame frames[64];
+    pthread_mutex_lock(&lab_lock);
     int n = fos_lab_frames(rno, frames, 64);
+    pthread_mutex_unlock(&lab_lock);
     if (n > shot) n = shot;
     int pos = 0;
     for (int i = 0; i < n && pos < out_size - 1; i++)
@@ -509,12 +518,12 @@ void mf_set_setting(int id, int val)
     pthread_mutex_unlock(&state_lock);
 }
 
-int mf_lab_rolls(char *out, int out_size)
+static int lab_rolls_unlocked(char *out, int out_size)
 {
     if (!out || out_size <= 0) return 0;
     out[0] = 0;
-    struct fos_lab_roll rolls[32];
-    int n = fos_lab_scan(rolls, 32);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int n = fos_lab_scan(rolls, MAX_ROLLS);
     int pos = 0;
     for (int i = 0; i < n && pos < out_size - 1; i++)
     {
@@ -529,12 +538,12 @@ int mf_lab_rolls(char *out, int out_size)
     return n;
 }
 
-int mf_lab_roll_prints(int roll_no, char *out, int out_size)
+static int lab_roll_prints_unlocked(int roll_no, char *out, int out_size)
 {
     if (!out || out_size <= 0) return 0;
     out[0] = 0;
-    struct fos_lab_roll rolls[32];
-    int nrolls = fos_lab_scan(rolls, 32);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int nrolls = fos_lab_scan(rolls, MAX_ROLLS);
     int film_idx = -1;
     for (int i = 0; i < nrolls; i++)
         if (rolls[i].number == roll_no) { film_idx = rolls[i].film; break; }
@@ -571,13 +580,13 @@ int mf_lab_roll_prints(int roll_no, char *out, int out_size)
     return n;
 }
 
-int mf_lab_delete(int roll_no, int whole)
+static int lab_delete_unlocked(int roll_no, int whole)
 {
     struct fos_lab_frame frames[FOS_MAX_FRAMES];
     return fos_lab_delete(roll_no, whole, frames);
 }
 
-int mf_lab_has_raws(int roll_no)
+static int lab_has_raws_unlocked(int roll_no)
 {
     struct fos_lab_frame frames[64];
     int n = fos_lab_frames(roll_no, frames, 64);
@@ -586,7 +595,7 @@ int mf_lab_has_raws(int roll_no)
     return 0;
 }
 
-int mf_lab_set_film(int roll_no, int film_idx)
+static int lab_set_film_unlocked(int roll_no, int film_idx)
 {
     if (roll_no <= 0 || film_idx < 0 || film_idx >= fos_nfilms) return -1;
     pthread_mutex_lock(&state_lock);
@@ -668,18 +677,45 @@ void mf_dev_set_recipe(int grain_pct, int hal_pct)
     dk_hal = fos_clamp(hal_pct, 0, 200);
 }
 
+/* The developing engine has one film table and one thread pool, shared by the
+ * darkroom (DevelopService) and the import editor's grading, so one of them is in
+ * it at a time. A ticket lock: the darkroom takes it again straight after each
+ * step, and a plain mutex would let it keep the editor waiting. */
+static pthread_mutex_t engine_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t engine_cv = PTHREAD_COND_INITIALIZER;
+static unsigned engine_next, engine_serving;
+
+static void engine_lock(void)
+{
+    pthread_mutex_lock(&engine_mtx);
+    unsigned ticket = engine_next++;
+    while (ticket != engine_serving) pthread_cond_wait(&engine_cv, &engine_mtx);
+    pthread_mutex_unlock(&engine_mtx);
+}
+
+static void engine_unlock(void)
+{
+    pthread_mutex_lock(&engine_mtx);
+    engine_serving++;
+    pthread_cond_broadcast(&engine_cv);
+    pthread_mutex_unlock(&engine_mtx);
+}
+
 int mf_grade_rgba(uint32_t *rgba, int w, int h, int stride_px, int film,
                   float push_ev, int grain_pct, int hal_pct, unsigned seed)
 {
     char cache[64];
+    engine_lock();
     fos_lab_cache_dir(cache, sizeof(cache));
     fos_dev_cache(cache);
-    return fos_dev_grade_rgba(rgba, w, h, stride_px, film, push_ev, grain_pct, hal_pct, seed);
+    int ok = fos_dev_grade_rgba(rgba, w, h, stride_px, film, push_ev, grain_pct, hal_pct, seed);
+    engine_unlock();
+    return ok;
 }
 
 const char *mf_dev_error(void) { return dk_err; }
 
-void mf_dev_close(void)
+static void dev_close(void)
 {
     if (dk_dev) { fos_dev_free(dk_dev); dk_dev = 0; }
     fos_dev_release();
@@ -689,21 +725,43 @@ void mf_dev_close(void)
     dk_target = 0;
 }
 
-int mf_dev_open(int roll_no, int size, int push_stops, int target_frame)
+void mf_dev_close(void)
 {
-    mf_dev_close();
+    engine_lock();
+    dev_close();
+    engine_unlock();
+}
+
+static void lab_print_path_locked(char *buf, int size, int roll_no, int frame)
+{
+    pthread_mutex_lock(&lab_lock);
+    fos_lab_print_path(buf, size, roll_no, frame);
+    pthread_mutex_unlock(&lab_lock);
+}
+
+static void lab_zoom_path_locked(char *buf, int size, int roll_no, int frame)
+{
+    pthread_mutex_lock(&lab_lock);
+    fos_lab_zoom_path(buf, size, roll_no, frame);
+    pthread_mutex_unlock(&lab_lock);
+}
+
+static int dev_open(int roll_no, int size, int push_stops, int target_frame)
+{
+    dev_close();
     dk_failed = 0;
     dk_err[0] = 0;
     char cache[64];
     fos_lab_cache_dir(cache, sizeof(cache));
     fos_dev_cache(cache);
 
-    struct fos_lab_roll rolls[32];
-    int nrolls = fos_lab_scan(rolls, 32);
+    pthread_mutex_lock(&lab_lock);
+    struct fos_lab_roll rolls[MAX_ROLLS];
+    int nrolls = fos_lab_scan(rolls, MAX_ROLLS);
     int film = -1;
     for (int i = 0; i < nrolls; i++)
         if (rolls[i].number == roll_no) { film = rolls[i].film; break; }
-    if (film < 0 || film >= fos_nfilms) return -1;
+    if (film < 0 || film >= fos_nfilms) { pthread_mutex_unlock(&lab_lock); return -1; }
 
     dk_roll = roll_no;
     dk_film = film;
@@ -711,20 +769,29 @@ int mf_dev_open(int roll_no, int size, int push_stops, int target_frame)
     dk_push = fos_clamp(push_stops, -2, 2);
     dk_target = target_frame;
     dk_nframes = fos_lab_frames(roll_no, dk_frames, 64);
-    if (dk_nframes <= 0) return 0;
+    if (dk_nframes <= 0) { pthread_mutex_unlock(&lab_lock); return 0; }
 
     fos_lab_prepare(roll_no);
     const char *first = 0;
     for (int i = 0; i < dk_nframes; i++)
         if (dk_frames[i].when[0] && (!first || strcmp(dk_frames[i].when, first) < 0)) first = dk_frames[i].when;
     if (fos_lab_dcim_dir(dk_dcim, sizeof(dk_dcim), roll_no, film, first) < 0) dk_dcim[0] = 0;
+    pthread_mutex_unlock(&lab_lock);
 
-    /* wait if a CR2/DNG is still being written on the card */
-    for (int w = 0; cr2_pending > 0 && w < 10000; w += 100) sleep_ms(100);
     return dk_target > 0 ? 1 : dk_nframes;
 }
 
-int mf_dev_step(int budget_ms, int out[3])
+int mf_dev_open(int roll_no, int size, int push_stops, int target_frame)
+{
+    /* wait if a CR2/DNG is still being written on the card (outside the lock) */
+    for (int w = 0; cr2_pending > 0 && w < 10000; w += 100) sleep_ms(100);
+    engine_lock();
+    int n = dev_open(roll_no, size, push_stops, target_frame);
+    engine_unlock();
+    return n;
+}
+
+static int dev_step_one(int budget_ms, int out[3])
 {
     out[0] = 0; out[1] = dk_done; out[2] = 0;
     if (!dk_dev)
@@ -734,7 +801,7 @@ int mf_dev_step(int budget_ms, int out[3])
             const struct fos_lab_frame *f = &dk_frames[dk_fi++];
             if (dk_target > 0 && f->no != dk_target) continue;
             char path[64], jpeg[220] = "";
-            fos_lab_print_path(path, sizeof(path), dk_roll, f->no);
+            lab_print_path_locked(path, sizeof(path), dk_roll, f->no);
             if (dk_dcim[0])
             {
                 const char *base = strrchr(f->cr2, '/');
@@ -757,7 +824,7 @@ int mf_dev_step(int budget_ms, int out[3])
             if (dk_dev && dk_size > FOS_SIZE_S)
             {
                 char zoom[64];
-                fos_lab_zoom_path(zoom, sizeof(zoom), dk_roll, f->no);
+                lab_zoom_path_locked(zoom, sizeof(zoom), dk_roll, f->no);
                 fos_dev_big(dk_dev, dk_size, zoom);
             }
             if (dk_dev && settings[FS_STAMP]) fos_dev_stamp(dk_dev, 1);
@@ -773,15 +840,15 @@ int mf_dev_step(int budget_ms, int out[3])
             const char *pp[64];
             for (int i = 0; i < dk_nframes && i < 64; i++)
             {
-                fos_lab_print_path(paths[i], sizeof(paths[i]), dk_roll, dk_frames[i].no);
+                lab_print_path_locked(paths[i], sizeof(paths[i]), dk_roll, dk_frames[i].no);
                 pp[i] = paths[i];
             }
             char sheet_path[64];
-            fos_lab_print_path(sheet_path, sizeof(sheet_path), dk_roll, 0);
+            lab_print_path_locked(sheet_path, sizeof(sheet_path), dk_roll, 0);
             fos_dev_sheet(sheet_path, dk_film, pp, dk_nframes);
             out[1] = dk_done;
             int all_failed = dk_failed > 0 && dk_failed >= dk_done;
-            mf_dev_close();
+            dev_close();
             post_event(MF_EV_DEVELOPING, 0, 0);
             return all_failed ? -1 : 0;
         }
@@ -810,7 +877,15 @@ int mf_dev_step(int budget_ms, int out[3])
     return 1;
 }
 
-int mf_dev_preview_bmp(uint32_t *argb, int w, int h)
+int mf_dev_step(int budget_ms, int out[3])
+{
+    engine_lock();
+    int r = dev_step_one(budget_ms, out);
+    engine_unlock();
+    return r;
+}
+
+static int dev_preview_bmp(uint32_t *argb, int w, int h)
 {
     if (!dk_dev || w <= 0 || h <= 0) return 0;
     uint8_t *lum = malloc((size_t) w * h);
@@ -829,6 +904,14 @@ int mf_dev_preview_bmp(uint32_t *argb, int w, int h)
         }
     }
     free(lum);
+    return ok;
+}
+
+int mf_dev_preview_bmp(uint32_t *argb, int w, int h)
+{
+    engine_lock();
+    int ok = dev_preview_bmp(argb, w, h);
+    engine_unlock();
     return ok;
 }
 
@@ -918,4 +1001,54 @@ int mf_init(const char *files_dir, const char *card_dir)
     if (roll.film >= fos_nfilms) roll.loaded = 0;
     logf_("card %s, roll %d (%s), last frame IMG_%04d", card, roll.number, roll.loaded ? "loaded" : "none", file_no);
     return 0;
+}
+
+/* ---------------------------------------------------------------- rolls, one reader at a time */
+
+int mf_pending_rolls(void)
+{
+    pthread_mutex_lock(&lab_lock);
+    int res = pending_rolls_unlocked();
+    pthread_mutex_unlock(&lab_lock);
+    return res;
+}
+
+int mf_lab_rolls(char *out, int out_size)
+{
+    pthread_mutex_lock(&lab_lock);
+    int res = lab_rolls_unlocked(out, out_size);
+    pthread_mutex_unlock(&lab_lock);
+    return res;
+}
+
+int mf_lab_roll_prints(int roll_no, char *out, int out_size)
+{
+    pthread_mutex_lock(&lab_lock);
+    int res = lab_roll_prints_unlocked(roll_no, out, out_size);
+    pthread_mutex_unlock(&lab_lock);
+    return res;
+}
+
+int mf_lab_delete(int roll_no, int whole)
+{
+    pthread_mutex_lock(&lab_lock);
+    int res = lab_delete_unlocked(roll_no, whole);
+    pthread_mutex_unlock(&lab_lock);
+    return res;
+}
+
+int mf_lab_has_raws(int roll_no)
+{
+    pthread_mutex_lock(&lab_lock);
+    int res = lab_has_raws_unlocked(roll_no);
+    pthread_mutex_unlock(&lab_lock);
+    return res;
+}
+
+int mf_lab_set_film(int roll_no, int film_idx)
+{
+    pthread_mutex_lock(&lab_lock);
+    int res = lab_set_film_unlocked(roll_no, film_idx);
+    pthread_mutex_unlock(&lab_lock);
+    return res;
 }

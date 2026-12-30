@@ -1,5 +1,7 @@
 package app.mfilm.android
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
@@ -171,7 +173,9 @@ class Ui {
     var manualShutterIdx by mutableIntStateOf(3) // 1/125
     var manualIsoIdx by mutableIntStateOf(2)     // 400
     var zoom by mutableFloatStateOf(1f)
-    var lenses by mutableStateOf(listOf(1f))
+    var lenses by mutableStateOf(emptyList<Lens>())
+    var lensStrip by mutableStateOf(false)
+    var rawShot by mutableStateOf(false)
     var pendingRolls by mutableIntStateOf(0)
     var leftHanded by mutableStateOf(false)
     var realisticWind by mutableStateOf(false)
@@ -305,32 +309,76 @@ fun PrintsKey(developing: Boolean, modifier: Modifier = Modifier, onClick: () ->
     }
 }
 
-/** Lens ring: 0.6 · 1 · 2 — tap a number to switch focal length. */
+/**
+ * Lens key: the focal length in use. Drag across it to step through them, tap for the whole
+ * strip over the finder.
+ */
 @Composable
-fun LensRing(ui: Ui, modifier: Modifier = Modifier, onZoom: (Float) -> Unit) {
+fun LensKey(ui: Ui, modifier: Modifier = Modifier, onZoom: (Float) -> Unit) {
+    val view = LocalView.current
+    val zoom by rememberUpdatedState(onZoom)
+    val current = ui.lenses.minByOrNull { abs(it.ratio - ui.zoom) } ?: return
+    Column(
+        modifier
+            .defaultMinSize(52.dp, 36.dp)
+            .background(Look.Window, RoundedCornerShape(3.dp))
+            .border(1.dp, Look.Brass, RoundedCornerShape(3.dp))
+            .semantics { contentDescription = "Lens ${current.label}"; role = Role.Button }
+            .pointerInput(Unit) {
+                var moved = 0f
+                detectDragGestures(onDragStart = { moved = 0f }) { change, drag ->
+                    change.consume()
+                    moved += drag.x
+                    val step = 24.dp.toPx()
+                    if (abs(moved) < step) return@detectDragGestures
+                    val at = ui.lenses.indices.minByOrNull { abs(ui.lenses[it].ratio - ui.zoom) } ?: return@detectDragGestures
+                    val to = (at + if (moved > 0) 1 else -1).coerceIn(ui.lenses.indices)
+                    moved = 0f
+                    if (to != at) {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        zoom(ui.lenses[to].ratio)
+                    }
+                }
+            }
+            .clickable(remember { MutableInteractionSource() }, indication = null) { ui.lensStrip = !ui.lensStrip }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Label(current.label, size = 12.sp, color = Look.Amber)
+        Label(if (ui.rawShot) "RAW" else "JPG", size = 8.sp, color = Look.Dim)
+    }
+}
+
+/** every focal length, over the bottom of the finder; a dot marks a lens of its own */
+@Composable
+private fun LensStrip(ui: Ui, modifier: Modifier = Modifier, onZoom: (Float) -> Unit) {
     val view = LocalView.current
     Row(
         modifier
-            .background(Look.Window, RoundedCornerShape(3.dp))
+            .padding(6.dp)
+            .background(Look.Window.copy(alpha = 0.9f), RoundedCornerShape(3.dp))
             .border(1.dp, Look.Brass, RoundedCornerShape(3.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 4.dp),
     ) {
-        ui.lenses.forEachIndexed { idx, ratio ->
-            if (idx > 0) Label("·", size = 12.sp, color = Look.Dim)
-            val active = abs(ui.zoom - ratio) < 0.05f
-            val label = if (ratio < 1f) "%.1f".format(ratio) else "%.0f".format(ratio)
+        val current = ui.lenses.minByOrNull { abs(it.ratio - ui.zoom) }
+        ui.lenses.forEach { lens ->
             Box(
                 Modifier
-                    .defaultMinSize(28.dp, 36.dp)
-                    .clickable(remember { MutableInteractionSource() }, indication = null, role = Role.Button) {
+                    .defaultMinSize(46.dp, 44.dp)
+                    .clickable(role = Role.Button) {
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onZoom(ratio)
+                        ui.lensStrip = false
+                        onZoom(lens.ratio)
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Label(label, size = 12.sp, color = if (active) Look.Amber else Look.Ivory)
+                Label(
+                    (if (lens.real) "• " else "") + lens.label,
+                    size = 12.sp,
+                    color = if (lens == current) Look.Amber else Look.Ivory,
+                )
             }
         }
     }
@@ -885,6 +933,7 @@ private fun Finder(ui: Ui, preview: View, on: Actions, ratio: Float, modifier: M
                 drawText(m, topLeft = Offset(tx, ty))
             }
         }
+        if (ui.lensStrip && !ui.cleanFinder) LensStrip(ui, Modifier.align(Alignment.BottomCenter), onZoom = on.zoom)
         LaunchedEffect(ui.focus, ui.focusLocked) {
             if (ui.focus != null && !ui.focusLocked) { delay(1200); ui.focus = null }
         }
@@ -917,7 +966,7 @@ private fun Level(ui: Ui, preview: View, on: Actions) {
         ) {
             if (!ui.cleanFinder) {
                 FilmWindow(ui, Modifier.fillMaxWidth(), on.film)
-                if (ui.lenses.size > 1) LensRing(ui, onZoom = on.zoom)
+                if (ui.lenses.size > 1) LensKey(ui, onZoom = on.zoom)
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     if (ui.mfSupported) {
                         Key(if (ui.mfEnabled) "MF" else "AF", color = if (ui.mfEnabled) Look.Amber else Look.Dim, modifier = Modifier.defaultMinSize(30.dp, 36.dp), onClick = on.toggleMf)
@@ -1022,7 +1071,7 @@ private fun Upright(ui: Ui, preview: View, on: Actions) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (ui.lenses.size > 1) LensRing(ui, onZoom = on.zoom)
+                    if (ui.lenses.size > 1) LensKey(ui, onZoom = on.zoom)
                     val flsLabel = when (ui.flashMode) { 1 -> "FA"; 2 -> "F1"; else -> "FL" }
                     Key(flsLabel, color = if (ui.flashMode != 0) Look.Amber else Look.Dim, modifier = Modifier.defaultMinSize(32.dp, 38.dp), onClick = on.toggleFlash)
                     Key(if (ui.frontCamera) "FRT" else "CAM", color = if (ui.frontCamera) Look.Amber else Look.Dim, modifier = Modifier.defaultMinSize(34.dp, 38.dp), onClick = on.toggleCamera)

@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
@@ -46,6 +47,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -67,10 +69,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.lifecycleScope
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var card: Card
@@ -79,6 +87,10 @@ class MainActivity : ComponentActivity() {
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var rawCapture = false
+    private var supportsRaw = false
+    private var inFlight = 0            // camera captures not yet answered
+    private var lastAperture = 0f
+    private var pendingZoom: Float? = null  // a lens chosen while a shot was being written
     private var minFocusDist = 0f
 
     private var held = Surface.ROTATION_90
@@ -97,6 +109,10 @@ class MainActivity : ComponentActivity() {
     }
     private val captureExecutor = Executors.newSingleThreadExecutor()
     private val histExecutor = Executors.newSingleThreadExecutor()
+    // saving imports takes seconds per photo: not on the queue the camera's shots wait in
+    private val importExecutor = Executors.newSingleThreadExecutor()
+    private var previewUseCase: Preview? = null
+    private var histogramFailed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private var soundPool: SoundPool? = null
     private var sfxShutter = 0
@@ -301,6 +317,9 @@ class MainActivity : ComponentActivity() {
             },
             toggleCamera = {
                 ui.frontCamera = !ui.frontCamera
+                ui.zoom = 1f
+                pendingZoom = null
+                ui.lensStrip = false
                 if (ui.frontCamera) {
                     ui.mfEnabled = false
                     ui.mfLoupe = false
@@ -377,7 +396,7 @@ class MainActivity : ComponentActivity() {
                     initialRoll = ui.printsRoll,
                     onBack = { ui.route = Route.CAMERA },
                 )
-                Route.SETTINGS -> SettingsScreen(
+                Route.SETTINGS -> { LaunchedEffect(Unit) { refreshRawBytes() }; SettingsScreen(
                     ui = ui,
                     onToggleShooting = {
                         ui.singleShot = !ui.singleShot
@@ -461,20 +480,22 @@ class MainActivity : ComponentActivity() {
                         prefs.edit().putBoolean("auto_clean_raw", ui.autoCleanRaw).apply()
                     },
                     onCleanRaws = {
-                        val cleaned = card.cleanAllDevelopedRaws()
-                        ui.rawBytes = card.rawStorageBytes()
-                        Toast.makeText(
-                            this,
-                            if (cleaned > 0) "Cleaned $cleaned developed RAW files" else "No developed RAW files to clean",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        lifecycleScope.launch {
+                            val cleaned = withContext(Dispatchers.IO) { card.cleanAllDevelopedRaws() }
+                            refreshRawBytes()
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (cleaned > 0) "Cleaned $cleaned developed RAW files" else "No developed RAW files to clean",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     },
                     onToggleHand = {
                         ui.leftHanded = !ui.leftHanded
                         prefs.edit().putBoolean("left_handed", ui.leftHanded).apply()
                     },
                     onBack = { ui.route = Route.CAMERA },
-                )
+                ) }
             }
         }
         applyRouteFromIntent(intent)
@@ -482,7 +503,7 @@ class MainActivity : ComponentActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
         else askCamera.launch(Manifest.permission.CAMERA)
 
-        card.exportPrints()
+        DevelopService.catchUp(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -499,6 +520,15 @@ class MainActivity : ComponentActivity() {
             "prints" -> { ui.printsRoll = -1; ui.route = Route.PRINTS }
             "settings" -> ui.route = Route.SETTINGS
         }
+    }
+
+    // rotation is in configChanges: the activity and what's on screen stay, so the
+    // live view has to be told which way up the display now is
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        @Suppress("DEPRECATION")
+        previewUseCase?.targetRotation = windowManager.defaultDisplay.rotation
+        immersive()
     }
 
     private fun immersive() {
@@ -582,8 +612,10 @@ class MainActivity : ComponentActivity() {
             ui.shutterFlash = true
             playShutterSound()
             preview.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            inFlight++
             ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
+                    runOnUiThread { captureAnswered() }
                     val half = try {
                         frameHalfOf(image)
                     } catch (t: Throwable) {
@@ -613,6 +645,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onError(e: ImageCaptureException) {
+                    runOnUiThread { captureAnswered() }
                     Log.e(Card.TAG, "half-frame capture", e)
                 }
             })
@@ -628,8 +661,10 @@ class MainActivity : ComponentActivity() {
             ui.shutterFlash = true
             playShutterSound()
             preview.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            inFlight++
             ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
+                    runOnUiThread { captureAnswered() }
                     val snap = try {
                         frameOf(image)
                     } catch (t: Throwable) {
@@ -659,6 +694,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onError(e: ImageCaptureException) {
+                    runOnUiThread { captureAnswered() }
                     Log.e(Card.TAG, "double exposure capture", e)
                 }
             })
@@ -765,6 +801,8 @@ class MainActivity : ComponentActivity() {
                         val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                         val isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY)
                         val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                        // each lens has its own aperture, and the camera may change lens by itself
+                        val ap = result.get(CaptureResult.LENS_APERTURE)
                         val shutterStr = if (expNs != null && expNs > 0L) {
                             val sec = expNs / 1_000_000_000.0
                             if (sec >= 0.4) "%.1f\"".format(sec)
@@ -776,6 +814,11 @@ class MainActivity : ComponentActivity() {
                             else -> ui.ev.coerceIn(-2, 2).let { if (it == 0) 1 else it }
                         }
                         runOnUiThread {
+                            if (ap != null && ap > 0f && ap != lastAperture) {
+                                lastAperture = ap
+                                Native.setShotFstop((ap * 100f).toInt())
+                                ui.liveFstop = "f/%.1f".format(ap)
+                            }
                             if (!ui.manualExp) {
                                 if (shutterStr != null) ui.liveShutter = shutterStr
                                 if (isoVal != null) ui.liveIso = isoVal
@@ -785,11 +828,13 @@ class MainActivity : ComponentActivity() {
                     }
                 })
                 val pv = pvb.build()
+                previewUseCase = pv
                 pv.setSurfaceProvider(preview.surfaceProvider)
 
-                val supportsRaw = ImageCapture.OUTPUT_FORMAT_RAW in
+                supportsRaw = ImageCapture.OUTPUT_FORMAT_RAW in
                     ImageCapture.getImageCaptureCapabilities(provider.getCameraInfo(camSel)).supportedOutputFormats
-                rawCapture = supportsRaw && !ui.doubleExposure && !ui.halfFrame && !ui.frontCamera
+                rawCapture = wantsRaw(ui.zoom)
+                ui.rawShot = rawCapture
                 val mode = if (ui.doubleExposure || ui.halfFrame) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                     else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
                 val icb = ImageCapture.Builder().setCaptureMode(mode)
@@ -800,10 +845,18 @@ class MainActivity : ComponentActivity() {
                 } else icb.setResolutionSelector(selector)
                 val ic = icb.build()
                 provider.unbindAll()
+                val ev = ui.ev
+                ui.focusLocked = false
                 camera = provider.bindToLifecycle(this, camSel, pv, ic).also {
                     exposureScale(it)
                     zoomScale(it)
                     readLensSpecs()
+                    lastAperture = 0f       // that was the first camera's; the next frame says which is in use
+                    // a rebind forgets the exposure compensation
+                    if (ev != ui.ev && ev in ui.evMin..ui.evMax) {
+                        it.cameraControl.setExposureCompensationIndex(ev)
+                        ui.ev = ev
+                    }
                 }
                 imageCapture = ic
                 applyFlashMode()
@@ -863,22 +916,58 @@ class MainActivity : ComponentActivity() {
         ctrl.setCaptureRequestOptions(b.build())
     }
 
+    /** RAW is the whole main sensor, never zoomed: only the main lens's own framing may use it */
+    private fun wantsRaw(zoom: Float) = supportsRaw && kotlin.math.abs(zoom - 1f) < 0.01f &&
+        !ui.doubleExposure && !ui.halfFrame && !ui.frontCamera
+
     private fun setZoom(ratio: Float) {
         val cam = camera ?: return
+        if (inFlight > 0) {             // rebinding now would lose the shot: right after it
+            pendingZoom = ratio
+            return
+        }
         val z = cam.cameraInfo.zoomState.value
-        val clamped = if (z != null) ratio.coerceIn(z.minZoomRatio, z.maxZoomRatio) else ratio
-        cam.cameraControl.setZoomRatio(clamped)
-        ui.zoom = ratio
+        ui.zoom = if (z != null) ratio.coerceIn(z.minZoomRatio, z.maxZoomRatio) else ratio
+        if (wantsRaw(ui.zoom) != rawCapture) {
+            ui.rawShot = wantsRaw(ui.zoom)
+            startCamera()
+        } else cam.cameraControl.setZoomRatio(ui.zoom)
     }
 
     private fun zoomScale(cam: Camera) {
         val z = cam.cameraInfo.zoomState.value
-        val list = mutableListOf<Float>()
-        if (z != null && z.minZoomRatio <= 0.65f) list.add(0.6f)
-        list.add(1f)
-        if (z == null || z.maxZoomRatio >= 2f) list.add(2f)
-        ui.lenses = list
-        ui.zoom = 1f
+        val min = z?.minZoomRatio ?: 1f
+        val max = z?.maxZoomRatio ?: 1f
+        var main: Float? = null
+        var others = emptyList<Float>()
+        try {
+            val manager = getSystemService(CAMERA_SERVICE) as CameraManager
+            val chars = manager.getCameraCharacteristics(Camera2CameraInfo.from(cam.cameraInfo).cameraId)
+            main = lensMm(chars)
+            others = chars.physicalCameraIds.mapNotNull {
+                runCatching { lensMm(manager.getCameraCharacteristics(it)) }.getOrNull()
+            }
+        } catch (t: Throwable) { Log.w(Card.TAG, "read focal lengths", t) }
+        ui.lenses = lensPresets(main, others, min, max)
+        // the chosen lens stays through a rebind
+        ui.zoom = ui.zoom.coerceIn(min, max)
+        cam.cameraControl.setZoomRatio(ui.zoom)
+    }
+
+    private fun captureAnswered() {
+        inFlight--
+        if (inFlight > 0) return
+        pendingZoom?.let { pendingZoom = null; setZoom(it) }
+    }
+
+    private fun lensMm(c: CameraCharacteristics): Float? {
+        val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val size = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        // the picture uses the active array, a little narrower than the whole chip
+        val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width()
+        val whole = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)?.width
+        val used = if (active != null && whole != null && whole > 0) active.toFloat() / whole else 1f
+        return equivalentMm(focal, size.width * used)
     }
 
     /** a drag up or down on LiveView: the exposure, a step at a time */
@@ -921,7 +1010,7 @@ class MainActivity : ComponentActivity() {
                 if (loc != null && (best == null || loc.time > best.time)) best = loc
             }
             if (best != null) card.recordGps(fileNumber, best.latitude, best.longitude)
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(Card.TAG, "last location", t) }
     }
 
     private fun exportImportedPhotos(
@@ -937,9 +1026,9 @@ class MainActivity : ComponentActivity() {
     ) {
         importing = true
         importProgress = "GRADING 1 OF ${uris.size}…"
-        captureExecutor.execute {
+        importExecutor.execute {
             try {
-                val saved = card.exportImportedBatch(
+                val failed = card.exportImportedBatch(
                     uris = uris,
                     filmIdx = filmIdx,
                     filmName = filmName,
@@ -952,15 +1041,14 @@ class MainActivity : ComponentActivity() {
                 ) { done, total ->
                     runOnUiThread { importProgress = "SAVING $done OF $total…" }
                 }
+                val saved = uris.size - failed.size
+                val message = if (failed.isEmpty()) "Saved $saved photo${if (saved == 1) "" else "s"} to Pictures/M-Film"
+                    else "Saved $saved of ${uris.size}. Not saved: photo ${failed.joinToString()}"
                 runOnUiThread {
                     importing = false
                     importProgress = ""
-                    if (saved > 0) {
-                        DevelopState.status = "Saved $saved original-size photo${if (saved == 1) "" else "s"} ($filmName) to Pictures/M-Film"
-                        Toast.makeText(this, "Saved $saved photo${if (saved == 1) "" else "s"} to Pictures/M-Film", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this, "Could not export selected photos", Toast.LENGTH_SHORT).show()
-                    }
+                    DevelopState.status = if (failed.isEmpty()) "$message ($filmName, original size)" else message
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 }
             } catch (t: Throwable) {
                 Log.e(Card.TAG, "exportImportedPhotos", t)
@@ -1005,13 +1093,16 @@ class MainActivity : ComponentActivity() {
         preview.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         if (rawCapture) {
             val part = card.rawPart(number)
+            inFlight++
             ic.takePicture(ImageCapture.OutputFileOptions.Builder(part).build(), captureExecutor,
                 object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        runOnUiThread { captureAnswered() }
                         Native.shotDone(card.rawDone(part, true), true)
                     }
 
                     override fun onError(e: ImageCaptureException) {
+                        runOnUiThread { captureAnswered() }
                         Log.e(Card.TAG, "RAW capture", e)
                         card.rawDone(part, false)
                         Native.shotDone(false, true)
@@ -1019,8 +1110,10 @@ class MainActivity : ComponentActivity() {
                 })
             return
         }
+        inFlight++
         ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
+                runOnUiThread { captureAnswered() }
                 val ok = try {
                     val photo = frameOf(image)
                     card.shot(number, photo)
@@ -1035,6 +1128,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onError(e: ImageCaptureException) {
+                runOnUiThread { captureAnswered() }
                 Log.e(Card.TAG, "capture", e)
                 Native.shotDone(false, false)
             }
@@ -1093,13 +1187,24 @@ class MainActivity : ComponentActivity() {
                     ui.route = Route.ROLL
                 }
             }
-            Native.EV_DEVELOPING -> if (a == 0) {
-                updateLabel()
-                card.exportPrints { n ->
-                    if (n > 0) runOnUiThread { Toast.makeText(this, "$n prints in Pictures/M-Film", Toast.LENGTH_LONG).show() }
-                }
-            }
+            // DevelopService exports the prints once it has finished them
+            Native.EV_DEVELOPING -> if (a == 0) updateLabel()
         }
+    }
+
+    /** lists and sizes every RAW on the card, so only for Settings, and off the main thread */
+    private fun refreshRawBytes() {
+        lifecycleScope.launch { ui.rawBytes = withContext(Dispatchers.IO) { card.rawStorageBytes() } }
+    }
+
+    private val widgetExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** a scan of every roll's log, so off the main thread; the newest answer wins */
+    private var pendingScan: Job? = null
+
+    private fun refreshPendingRolls() {
+        pendingScan?.cancel()
+        pendingScan = lifecycleScope.launch { ui.pendingRolls = withContext(Dispatchers.IO) { Native.pendingRolls() } }
     }
 
     /** the roll, for the screen (Ui.kt) */
@@ -1113,14 +1218,15 @@ class MainActivity : ComponentActivity() {
         ui.rollNumber = roll[5]
         val entry = if (ui.loaded) filmCatalog.firstOrNull { it.name == ui.film } else null
         ui.isBwFilm = entry?.group == 2
-        ui.pendingRolls = Native.pendingRolls()
-        ui.rawBytes = card.rawStorageBytes()
+        refreshPendingRolls()
         updateFilmPreviewMatrix()
         if (entry != null && ui.film != lastWidgetFilm) {
             lastWidgetFilm = ui.film
-            card.saveWidgetCanister(entry.index, ui.exposures)
+            val exposures = ui.exposures
+            widgetExecutor.execute { card.saveWidgetCanister(entry.index, exposures) }
         }
-        MFilmWidget.updateAll(this, ui)
+        // one thread, so the canister is written before the widget reads it
+        widgetExecutor.execute { MFilmWidget.updateAll(applicationContext, ui) }
     }
 
     private fun updateFilmPreviewMatrix() {
@@ -1191,7 +1297,7 @@ class MainActivity : ComponentActivity() {
                     break
                 }
             }
-        } catch (_: Throwable) { }
+        } catch (t: Throwable) { Log.w(Card.TAG, "read lens specs", t) }
     }
 
     private fun playSound(id: Int) {
@@ -1243,7 +1349,10 @@ class MainActivity : ComponentActivity() {
                                 ui.histogram = norm
                                 ui.highlightClipped = isClip
                             }
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            // this runs several times a second: once is enough in the log
+                            if (!histogramFailed) Log.w(Card.TAG, "histogram", t)
+                            histogramFailed = true
                             runCatching { bmp.recycle() }
                         }
                     }
@@ -1288,6 +1397,7 @@ class MainActivity : ComponentActivity() {
         halfFirst?.recycle()
         pendingDoubleBlend?.recycle()
         histExecutor.shutdownNow()
+        widgetExecutor.shutdown()
         soundPool?.release()
         soundPool = null
     }

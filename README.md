@@ -43,7 +43,7 @@ Every photograph is captured as sensor **RAW (DNG)** when supported (or 18 MP EO
 - **Electronic Horizon Spirit Level**: Accelerometer-driven center horizon bar that lights up amber within ±1.5° of level.
 - **Live Film Look Preview**: Real-time GPU `RenderEffect` preview (`FILM LOOK` / `B&W ONLY` / `RAW VIEW`) tailored to each loaded film stock's saturation, contrast, and warmth.
 - **White Balance Lock**: Cycle `AWB` / `DAY` (Daylight) / `TNG` (Tungsten) / `SHD` (Shade) via Camera2.
-- **Lens Ring, Flash & Front Camera**: Multi-lens focal switcher (`0.6× · 1× · 2×`), flash (`OFF / AUTO / ON`), front/back camera toggle, self-timer (`2s / 10s`), and hardware volume/camera button half-press & shutter release.
+- **Lens Key, Flash & Front Camera**: Focal lengths in 35 mm equivalents (drag to step, tap for all of them; RAW on the main lens only), flash (`OFF / AUTO / ON`), front/back camera toggle, self-timer (`2s / 10s`), and hardware volume/camera button half-press & shutter release.
 
 ### Analog Formats & Creative Shooting Modes
 - **Frame Formats**: Shoot classic **35mm (`3:2`)**, medium-format **6×6 Square (`1:1`)**, or panoramic **Hasselblad XPan (`65:24`)** with matching viewfinder crop masks and automatic print cropping.
@@ -110,6 +110,10 @@ Colour negative, slide, black & white, and cine film across four shelves.
 </table>
 
 **[View all 68 film stocks on the same reference photo →](FILMS.md)**
+
+<!-- film-states:start -->
+**None of the 68 film stocks is measured against the real film yet.** 65 are in the style of their film and not measured yet. 2 (Kodak HIE Infrared, Rollei Infrared 400) are impressions of infrared film: a Canon with its infrared filter in place does not record what that film does. 1 (CineStill 400T) is M-Film's own and stands for no real film. A film stock counts as measured when its colour and tone come within the pass marks of a lab scan of a roll of the real film, shot beside a Canon: [how a film stock becomes measured](docs/paired-shot.md). [Every film stock's state →](FILMS.md)
+<!-- film-states:end -->
 
 ---
 

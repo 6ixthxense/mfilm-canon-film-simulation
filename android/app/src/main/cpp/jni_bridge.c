@@ -146,9 +146,12 @@ JNIEXPORT void JNICALL FN(setShotFstop)(JNIEnv *env, jclass cls, jint fstopX100)
 
 JNIEXPORT jstring JNICALL FN(labRolls)(JNIEnv *env, jclass cls)
 {
-    char buf[4096];
-    mf_lab_rolls(buf, sizeof(buf));
-    return (*env)->NewStringUTF(env, buf);
+    char *buf = malloc(32768);              /* a line a roll */
+    if (!buf) return (*env)->NewStringUTF(env, "");
+    mf_lab_rolls(buf, 32768);
+    jstring res = (*env)->NewStringUTF(env, buf);
+    free(buf);
+    return res;
 }
 
 JNIEXPORT jstring JNICALL FN(labRollPrints)(JNIEnv *env, jclass cls, jint rollNo)
