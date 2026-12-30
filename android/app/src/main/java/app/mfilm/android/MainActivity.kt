@@ -47,6 +47,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -86,6 +87,9 @@ class MainActivity : ComponentActivity() {
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var rawCapture = false
+    private var supportsRaw = false
+    private var inFlight = 0            // camera captures not yet answered
+    private var lastAperture = 0f
     private var minFocusDist = 0f
 
     private var held = Surface.ROTATION_90
@@ -312,6 +316,8 @@ class MainActivity : ComponentActivity() {
             },
             toggleCamera = {
                 ui.frontCamera = !ui.frontCamera
+                ui.zoom = 1f
+                ui.lensStrip = false
                 if (ui.frontCamera) {
                     ui.mfEnabled = false
                     ui.mfLoupe = false
@@ -604,8 +610,10 @@ class MainActivity : ComponentActivity() {
             ui.shutterFlash = true
             playShutterSound()
             preview.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            inFlight++
             ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
+                    runOnUiThread { inFlight-- }
                     val half = try {
                         frameHalfOf(image)
                     } catch (t: Throwable) {
@@ -635,6 +643,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onError(e: ImageCaptureException) {
+                    runOnUiThread { inFlight-- }
                     Log.e(Card.TAG, "half-frame capture", e)
                 }
             })
@@ -650,8 +659,10 @@ class MainActivity : ComponentActivity() {
             ui.shutterFlash = true
             playShutterSound()
             preview.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            inFlight++
             ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
+                    runOnUiThread { inFlight-- }
                     val snap = try {
                         frameOf(image)
                     } catch (t: Throwable) {
@@ -681,6 +692,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onError(e: ImageCaptureException) {
+                    runOnUiThread { inFlight-- }
                     Log.e(Card.TAG, "double exposure capture", e)
                 }
             })
@@ -787,6 +799,8 @@ class MainActivity : ComponentActivity() {
                         val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                         val isoVal = result.get(CaptureResult.SENSOR_SENSITIVITY)
                         val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                        // each lens has its own aperture, and the camera may change lens by itself
+                        val ap = result.get(CaptureResult.LENS_APERTURE)
                         val shutterStr = if (expNs != null && expNs > 0L) {
                             val sec = expNs / 1_000_000_000.0
                             if (sec >= 0.4) "%.1f\"".format(sec)
@@ -798,6 +812,11 @@ class MainActivity : ComponentActivity() {
                             else -> ui.ev.coerceIn(-2, 2).let { if (it == 0) 1 else it }
                         }
                         runOnUiThread {
+                            if (ap != null && ap > 0f && ap != lastAperture) {
+                                lastAperture = ap
+                                Native.setShotFstop((ap * 100f).toInt())
+                                ui.liveFstop = "f/%.1f".format(ap)
+                            }
                             if (!ui.manualExp) {
                                 if (shutterStr != null) ui.liveShutter = shutterStr
                                 if (isoVal != null) ui.liveIso = isoVal
@@ -810,9 +829,10 @@ class MainActivity : ComponentActivity() {
                 previewUseCase = pv
                 pv.setSurfaceProvider(preview.surfaceProvider)
 
-                val supportsRaw = ImageCapture.OUTPUT_FORMAT_RAW in
+                supportsRaw = ImageCapture.OUTPUT_FORMAT_RAW in
                     ImageCapture.getImageCaptureCapabilities(provider.getCameraInfo(camSel)).supportedOutputFormats
-                rawCapture = supportsRaw && !ui.doubleExposure && !ui.halfFrame && !ui.frontCamera
+                rawCapture = wantsRaw(ui.zoom)
+                ui.rawShot = rawCapture
                 val mode = if (ui.doubleExposure || ui.halfFrame) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
                     else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
                 val icb = ImageCapture.Builder().setCaptureMode(mode)
@@ -823,10 +843,17 @@ class MainActivity : ComponentActivity() {
                 } else icb.setResolutionSelector(selector)
                 val ic = icb.build()
                 provider.unbindAll()
+                val ev = ui.ev
+                ui.focusLocked = false
                 camera = provider.bindToLifecycle(this, camSel, pv, ic).also {
                     exposureScale(it)
                     zoomScale(it)
                     readLensSpecs()
+                    // a rebind forgets the exposure compensation
+                    if (ev != ui.ev && ev in ui.evMin..ui.evMax) {
+                        it.cameraControl.setExposureCompensationIndex(ev)
+                        ui.ev = ev
+                    }
                 }
                 imageCapture = ic
                 applyFlashMode()
@@ -886,22 +913,49 @@ class MainActivity : ComponentActivity() {
         ctrl.setCaptureRequestOptions(b.build())
     }
 
+    /** RAW is the whole main sensor, never zoomed: only the main lens's own framing may use it */
+    private fun wantsRaw(zoom: Float) = supportsRaw && kotlin.math.abs(zoom - 1f) < 0.01f &&
+        !ui.doubleExposure && !ui.halfFrame && !ui.frontCamera
+
     private fun setZoom(ratio: Float) {
         val cam = camera ?: return
+        if (inFlight > 0) return        // rebinding now would lose the shot
         val z = cam.cameraInfo.zoomState.value
-        val clamped = if (z != null) ratio.coerceIn(z.minZoomRatio, z.maxZoomRatio) else ratio
-        cam.cameraControl.setZoomRatio(clamped)
-        ui.zoom = ratio
+        ui.zoom = if (z != null) ratio.coerceIn(z.minZoomRatio, z.maxZoomRatio) else ratio
+        if (wantsRaw(ui.zoom) != rawCapture) {
+            ui.rawShot = wantsRaw(ui.zoom)
+            startCamera()
+        } else cam.cameraControl.setZoomRatio(ui.zoom)
     }
 
     private fun zoomScale(cam: Camera) {
         val z = cam.cameraInfo.zoomState.value
-        val list = mutableListOf<Float>()
-        if (z != null && z.minZoomRatio <= 0.65f) list.add(0.6f)
-        list.add(1f)
-        if (z == null || z.maxZoomRatio >= 2f) list.add(2f)
-        ui.lenses = list
-        ui.zoom = 1f
+        val min = z?.minZoomRatio ?: 1f
+        val max = z?.maxZoomRatio ?: 1f
+        var main: Float? = null
+        var others = emptyList<Float>()
+        try {
+            val manager = getSystemService(CAMERA_SERVICE) as CameraManager
+            val chars = manager.getCameraCharacteristics(Camera2CameraInfo.from(cam.cameraInfo).cameraId)
+            main = lensMm(chars)
+            others = chars.physicalCameraIds.mapNotNull {
+                runCatching { lensMm(manager.getCameraCharacteristics(it)) }.getOrNull()
+            }
+        } catch (t: Throwable) { Log.w(Card.TAG, "read focal lengths", t) }
+        ui.lenses = lensPresets(main, others, min, max)
+        // the chosen lens stays through a rebind
+        ui.zoom = ui.zoom.coerceIn(min, max)
+        cam.cameraControl.setZoomRatio(ui.zoom)
+    }
+
+    private fun lensMm(c: CameraCharacteristics): Float? {
+        val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val size = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        // the picture uses the active array, a little narrower than the whole chip
+        val active = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width()
+        val whole = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)?.width
+        val used = if (active != null && whole != null && whole > 0) active.toFloat() / whole else 1f
+        return equivalentMm(focal, size.width * used)
     }
 
     /** a drag up or down on LiveView: the exposure, a step at a time */
@@ -1027,13 +1081,16 @@ class MainActivity : ComponentActivity() {
         preview.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         if (rawCapture) {
             val part = card.rawPart(number)
+            inFlight++
             ic.takePicture(ImageCapture.OutputFileOptions.Builder(part).build(), captureExecutor,
                 object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        runOnUiThread { inFlight-- }
                         Native.shotDone(card.rawDone(part, true), true)
                     }
 
                     override fun onError(e: ImageCaptureException) {
+                        runOnUiThread { inFlight-- }
                         Log.e(Card.TAG, "RAW capture", e)
                         card.rawDone(part, false)
                         Native.shotDone(false, true)
@@ -1041,8 +1098,10 @@ class MainActivity : ComponentActivity() {
                 })
             return
         }
+        inFlight++
         ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
+                runOnUiThread { inFlight-- }
                 val ok = try {
                     val photo = frameOf(image)
                     card.shot(number, photo)
@@ -1057,6 +1116,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onError(e: ImageCaptureException) {
+                runOnUiThread { inFlight-- }
                 Log.e(Card.TAG, "capture", e)
                 Native.shotDone(false, false)
             }
