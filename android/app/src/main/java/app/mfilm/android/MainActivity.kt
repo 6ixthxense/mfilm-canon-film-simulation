@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
     private var supportsRaw = false
     private var inFlight = 0            // camera captures not yet answered
     private var lastAperture = 0f
+    private var pendingZoom: Float? = null  // a lens chosen while a shot was being written
     private var minFocusDist = 0f
 
     private var held = Surface.ROTATION_90
@@ -317,6 +318,7 @@ class MainActivity : ComponentActivity() {
             toggleCamera = {
                 ui.frontCamera = !ui.frontCamera
                 ui.zoom = 1f
+                pendingZoom = null
                 ui.lensStrip = false
                 if (ui.frontCamera) {
                     ui.mfEnabled = false
@@ -613,7 +615,7 @@ class MainActivity : ComponentActivity() {
             inFlight++
             ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    runOnUiThread { inFlight-- }
+                    runOnUiThread { captureAnswered() }
                     val half = try {
                         frameHalfOf(image)
                     } catch (t: Throwable) {
@@ -643,7 +645,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onError(e: ImageCaptureException) {
-                    runOnUiThread { inFlight-- }
+                    runOnUiThread { captureAnswered() }
                     Log.e(Card.TAG, "half-frame capture", e)
                 }
             })
@@ -662,7 +664,7 @@ class MainActivity : ComponentActivity() {
             inFlight++
             ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    runOnUiThread { inFlight-- }
+                    runOnUiThread { captureAnswered() }
                     val snap = try {
                         frameOf(image)
                     } catch (t: Throwable) {
@@ -692,7 +694,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onError(e: ImageCaptureException) {
-                    runOnUiThread { inFlight-- }
+                    runOnUiThread { captureAnswered() }
                     Log.e(Card.TAG, "double exposure capture", e)
                 }
             })
@@ -849,6 +851,7 @@ class MainActivity : ComponentActivity() {
                     exposureScale(it)
                     zoomScale(it)
                     readLensSpecs()
+                    lastAperture = 0f       // that was the first camera's; the next frame says which is in use
                     // a rebind forgets the exposure compensation
                     if (ev != ui.ev && ev in ui.evMin..ui.evMax) {
                         it.cameraControl.setExposureCompensationIndex(ev)
@@ -919,7 +922,10 @@ class MainActivity : ComponentActivity() {
 
     private fun setZoom(ratio: Float) {
         val cam = camera ?: return
-        if (inFlight > 0) return        // rebinding now would lose the shot
+        if (inFlight > 0) {             // rebinding now would lose the shot: right after it
+            pendingZoom = ratio
+            return
+        }
         val z = cam.cameraInfo.zoomState.value
         ui.zoom = if (z != null) ratio.coerceIn(z.minZoomRatio, z.maxZoomRatio) else ratio
         if (wantsRaw(ui.zoom) != rawCapture) {
@@ -946,6 +952,12 @@ class MainActivity : ComponentActivity() {
         // the chosen lens stays through a rebind
         ui.zoom = ui.zoom.coerceIn(min, max)
         cam.cameraControl.setZoomRatio(ui.zoom)
+    }
+
+    private fun captureAnswered() {
+        inFlight--
+        if (inFlight > 0) return
+        pendingZoom?.let { pendingZoom = null; setZoom(it) }
     }
 
     private fun lensMm(c: CameraCharacteristics): Float? {
@@ -1085,12 +1097,12 @@ class MainActivity : ComponentActivity() {
             ic.takePicture(ImageCapture.OutputFileOptions.Builder(part).build(), captureExecutor,
                 object : ImageCapture.OnImageSavedCallback {
                     override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                        runOnUiThread { inFlight-- }
+                        runOnUiThread { captureAnswered() }
                         Native.shotDone(card.rawDone(part, true), true)
                     }
 
                     override fun onError(e: ImageCaptureException) {
-                        runOnUiThread { inFlight-- }
+                        runOnUiThread { captureAnswered() }
                         Log.e(Card.TAG, "RAW capture", e)
                         card.rawDone(part, false)
                         Native.shotDone(false, true)
@@ -1101,7 +1113,7 @@ class MainActivity : ComponentActivity() {
         inFlight++
         ic.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
-                runOnUiThread { inFlight-- }
+                runOnUiThread { captureAnswered() }
                 val ok = try {
                     val photo = frameOf(image)
                     card.shot(number, photo)
@@ -1116,7 +1128,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onError(e: ImageCaptureException) {
-                runOnUiThread { inFlight-- }
+                runOnUiThread { captureAnswered() }
                 Log.e(Card.TAG, "capture", e)
                 Native.shotDone(false, false)
             }
